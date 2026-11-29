@@ -71,7 +71,7 @@ description: Write idiomatic Rust code. Use when writing Rust code.
 
 ## Docs
 
-- All `pub` methods must have `///` doc comments
+- All methods spanning <5 lines must have a `///` doc comment
 - All `///` doc comments must be extremely concise
 - Imperative mood: `Returns the length` not `This function returns the length`
 - Don't restate the name: `fn connect()` doesn't need "Connects to the server"
