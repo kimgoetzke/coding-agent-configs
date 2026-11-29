@@ -1,6 +1,6 @@
 ---
 name: persist
-description: Store your findings, analysis, or other outcomes for future reference. Use when user asks you to do something that does not explicitly mention planning but clearly does not involve taking action yet e.g. analysing or investigating something.
+description: Records information for future reference based on the user's persistence preference. Use when user asks you to persist, record or store information.
 argument-hint: [topic to persist | empty to summarise the conversation so far]
 ---
 
