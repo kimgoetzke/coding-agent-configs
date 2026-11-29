@@ -63,7 +63,7 @@ Ignore local-only skills unless the script reports them as obsolete.
 - If `ALL_UP_TO_DATE`: tell the user all skills are up to date and stop
 - Otherwise, **FOR EACH** `CHANGED` or `MISSING_LOCALLY` skill:
   - List the skill name and summarise what changed (files added/removed/modified)
-  - Show the diff in a code block
+  - For small changes, how the diff in a code block
   - Ask the user if they want to apply this update
 - For each obsolete skill or file, name the old path and the replacement, or say it is deprecated if the replacement is empty. Ask separately whether to delete the old path. Approval to install the replacement does not authorise deletion.
 
