@@ -68,7 +68,7 @@ Read the [0.19 → 0.20 migration guide](https://bevy.org/learn/migration-guides
 ## Naming
 
 - No unnecessary abbreviations: `position` not `pos`
-- ECS systems: name ends in `_system`
+- ECS systems: name ends in `_system` e.g. `player_registration_system`
 - Message handlers: name starts with `handle_`, ends in `_message`
 
 ## ECS
@@ -85,6 +85,7 @@ Read the [0.19 → 0.20 migration guide](https://bevy.org/learn/migration-guides
 ### Plugin structure
 
 - Break the app into discrete modules using plugins
+- A file is a plugin and named after it e.g. `camera.rs` contains the `CameraPlugin`
 - All plugin structs must have a `///` doc comment explaining their purpose and scope
 
 ```rust
@@ -117,21 +118,20 @@ Tuple order alone does not order systems. Use `.chain()` when each system must f
     Update,
     (
         // 1. Input
-        handle_input,
+        handle_input_message,
 
         // 2. State changes
-        process_events,
-        update_state,
+        update_state_system,
 
         // 3. Derived values
-        calculate_derived_values,
+        calculate_derived_values_system,
 
         // 4. Visuals
-        update_materials,
-        update_animations,
+        update_materials_system,
+        update_animations_system,
 
         // 5. UI (last)
-        update_ui_displays,
+        update_ui_displays_system,
     )
         .chain(),
 )
