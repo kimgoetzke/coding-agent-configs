@@ -82,6 +82,7 @@ Tested on Windows 11 with Git Bash.
 - Give `--cwd` a Windows path, such as `C:\Users\<user>\projects\<repo>`. That form works. In Git Bash, `pwd -W` prints the current directory in Windows form. Passing `$PWD` (`/c/...`) is untested.
 - JSON responses contain Windows paths with escaped backslashes (`"C:\\Users\\..."`). Parse them with `jq`, not string matching.
 - For Codex on Windows, Herdr sends a paste boundary before Enter, so `agent prompt` works whatever the prompt length.
+- In Git Bash, prefix `herdr` with `MSYS_NO_PATHCONV=1` when a prompt starts with `/` (for example a slash command). Without it, Git Bash treats the whole argument as a Unix path list before `herdr.exe` sees it. `/monitor-pr-for-feedback https://...` arrived as `C:\Program Files\Git\monitor-deployment https;\\...`, with every `/` turned into `\` and every `:` into `;`. PowerShell does not do this.
 
 ### Windows Terminal fallback
 
