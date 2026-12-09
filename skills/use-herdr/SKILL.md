@@ -32,10 +32,10 @@ Herdr sets the caller's IDs in `HERDR_WORKSPACE_ID`, `HERDR_TAB_ID` and `HERDR_P
 2. Start the agent. The name must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents:
 
    ```bash
-   herdr agent start <name> --kind claude --pane <pane_id> --timeout 60000
+   herdr agent start <name> --kind <agent> --pane <pane_id> --timeout 60000
    ```
 
-   It returns once the agent is ready for input. `agent_not_ready` means the agent is stuck at a startup prompt (folder trust, for example). Inspect it with `herdr agent read <name>` and ask the user before answering it. Arguments for the agent CLI itself go after `--`. Run `herdr agent` to list other kinds, such as `codex` or `gemini`.
+   It returns once the agent is ready for input. `agent_not_ready` means the agent is stuck at a startup prompt (folder trust, for example). Inspect it with `herdr agent read <name>` and ask the user before answering it. Arguments for the agent CLI itself go after `--`. Run `herdr agent` to list agents, such as `claude`, `codex` or `gemini`.
 
 3. Send the prompt and wait:
 
@@ -89,7 +89,7 @@ Tested on Windows 11 with Git Bash.
 Use this only when `HERDR_ENV` is not set. `wt.exe` opens a tab, but it cannot send further prompts, wait for the agent or read its output:
 
 ```bash
-wt.exe -w 0 new-tab --title "<label>" -d "<repo path>" pwsh -NoExit -Command "claude '<prompt>'"
+wt.exe -w 0 new-tab --title "<label>" -d "<repo path>" pwsh -NoExit -Command "<agent> '<prompt>'"
 ```
 
 `wt` treats `;` as its own command separator, so escape it as `\;` inside the prompt.
