@@ -13,13 +13,19 @@ The skill takes one optional argument, `auto-close`. With it, you may close fini
 
 Load the `use-herdr` skill first. It has the command details. Run its `HERDR_ENV` check, and stop if it fails.
 
-This skill is agent agnostic. Three things depend on your harness:
+This skill is agent agnostic. Four things depend on your harness:
 
 - a **structured question tool**: one that shows the user multiple-choice questions. Use it whenever this skill says to ask the user to choose. If your harness has none, ask in plain text.
   - In Claude Code, use `AskUserQuestion`. It takes up to four questions per call, so ask about up to four workers at once.
 - a **background command**: a shell command that runs without blocking you and wakes you when it exits. Every watcher below needs one.
   - In Claude Code, run background commands with the Bash tool's `run_in_background`. Claude Code resumes you when the command exits. It may stop background commands when memory is low, which is one more reason to re-arm watchers when you reconcile.
 - your **agent kind**: run `herdr agent get "$HERDR_PANE_ID"` and read `.result.agent.agent` (for example `claude`). Start workers with the same kind (`herdr agent start --kind <kind>`) unless the user asks for another. Do not confuse it with `.agent_session.kind`, which is unrelated.
+- a **session rename command**: a prompt that renames the agent's own session without starting a turn. Send it with `herdr agent prompt <name> "<command>"` and no `--wait`, because there is no turn to wait for. If your harness has no such command, skip every rename step below; the Herdr name still identifies the agent.
+  - In Claude Code, the command is `/rename <name>`. The pane shows `Session renamed to: <name>`. Sent to your own pane, it queues and runs when your current turn ends.
+
+## Name your own session
+
+When the skill is invoked, read `.result.agent.name` from `herdr agent get "$HERDR_PANE_ID"`. If it is empty, give your pane a name with `herdr agent rename "$HERDR_PANE_ID" <repo abbreviation>-herdr`. Then send the session rename command with that name to `$HERDR_PANE_ID`.
 
 ## What you may do yourself
 
@@ -52,7 +58,7 @@ Also reconcile after your context has been compacted. The ledger and Herdr are t
 
 1. Run `herdr agent list`. Skip your own pane (`$HERDR_PANE_ID`).
 2. Remove any ledger line whose session is no longer listed, and tell the user which workers have gone.
-3. Adopt every listed agent that has no line. Read its tab title (`terminal_title_stripped`), then `herdr agent read <pane_id> --source recent-unwrapped --lines 120`. If it has no Herdr name, give it one with `herdr agent rename <pane_id> <name>`, following the naming scheme in [Start a worker](#start-a-worker), so later commands can address it by name. Write a line with an inferred goal. Do not prompt it or change it in any other way.
+3. Adopt every listed agent that has no line. Read its tab title (`terminal_title_stripped`), then `herdr agent read <pane_id> --source recent-unwrapped --lines 120`. If it has no Herdr name, give it one with `herdr agent rename <pane_id> <name>`, following the naming scheme in [Start a worker](#start-a-worker), so later commands can address it by name. Write a line with an inferred goal. Do not prompt it or change it in any other way. That includes the session rename command: an agent adopted here keeps its session name.
 4. Report a table of name, repo, goal, Herdr status and whether the worker needs the user. Put the ones that need the user first. Below the table, say whether auto-close is on, so the setting survives context compaction.
 5. Re-arm a watcher for every `spawned` worker that is still running (see [Watch workers](#watch-workers)). Background commands do not survive a restart of your own session, and your harness may stop them early.
 
@@ -67,8 +73,9 @@ Read a worker's output only when its status is `blocked`, `done` or `idle`, or w
 
 1. Find the repository's workspace in `herdr workspace list` by its `label` (the repository folder name). Do not check the file system for the repository. If the path is wrong, `tab create` or the worker will report it. If two workspaces share the label, use the one already hosting an agent in that repository. If none matches, create one with `herdr workspace create --cwd <repo path> --label <repo> --no-focus` and use the tab it returns.
 2. Create a tab there (`herdr tab create --workspace <id> --cwd <repo path> --label <name> --no-focus`). Start the worker with `herdr agent start <name> --kind <kind> --pane <pane_id>`. Name it `<repo abbreviation>-<topic>`, for example `sc-jwt-cache`.
-3. Add the ledger line.
-4. Send the task as a watched prompt (see below). Include the goal, any ticket key, and these closing lines: "Run `git status --short` before you change anything, so you can later tell which uncommitted changes are yours. When you finish, or need a decision from the user, end your message with a line starting `RESULT:` or `QUESTION:` that summarises it in one sentence."
+3. Send the session rename command with the worker's name as its first prompt, without `--wait`.
+4. Add the ledger line.
+5. Send the task as a watched prompt (see below). Include the goal, any ticket key, and these closing lines: "Run `git status --short` before you change anything, so you can later tell which uncommitted changes are yours. When you finish, or need a decision from the user, end your message with a line starting `RESULT:` or `QUESTION:` that summarises it in one sentence."
 
 ## Bring in an outside session
 
@@ -78,7 +85,8 @@ When the user asks you to bring a session that ran outside Herdr into it:
 2. Create the tab as in [Start a worker](#start-a-worker), then start the agent with your agent kind's resume flag after `--`:
    - In Claude Code: `herdr agent start <name> --kind claude --pane <pane_id> -- --resume <session id>`
 3. Check that `.agent_session.value` in the response matches the session ID.
-4. Add the ledger line with origin `adopted`.
+4. Send the session rename command with the worker's name, without `--wait`.
+5. Add the ledger line with origin `adopted`.
 
 ## Watch workers
 
