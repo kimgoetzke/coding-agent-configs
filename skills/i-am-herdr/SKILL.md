@@ -22,6 +22,7 @@ This skill is agent agnostic. Four things depend on your harness:
 - your **agent kind**: run `herdr agent get "$HERDR_PANE_ID"` and read `.result.agent.agent` (for example `claude`). Start workers with the same kind (`herdr agent start --kind <kind>`) unless the user asks for another. Do not confuse it with `.agent_session.kind`, which is unrelated.
 - a **session rename command**: a prompt that renames the agent's own session without starting a turn. Send it with `herdr agent prompt <name> "<command>"` and no `--wait`, because there is no turn to wait for. If your harness has no such command, skip every rename step below; the Herdr name still identifies the agent.
   - In Claude Code, the command is `/rename <name>`. The pane shows `Session renamed to: <name>`. Sent to your own pane, it queues and runs when your current turn ends.
+  - In Pi, the command is `/name <name>`.
 
 ## Name your own session
 
