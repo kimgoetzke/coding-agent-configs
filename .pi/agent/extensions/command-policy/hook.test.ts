@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { handleBashCommandPolicy } from "./hook";
+import { handleBashCommandPolicy, type CommandPolicyDeps } from "./hook";
+import type { PolicyLoadResult } from "./policy";
 
 describe("handleBashCommandPolicy", () => {
   it("returns a non-retry block reason for blocked commands", async () => {
@@ -12,10 +13,13 @@ describe("handleBashCommandPolicy", () => {
           kind: "loaded",
           sourcePath: "/tmp/project/.pi/command-policy.json5",
           policy: {
+            resolved: true,
             version: 1,
+            downgrade: { confirm: [], allow: [] },
             block: [
               {
                 kind: "block",
+                source: "project",
                 match: "git push --force*",
                 note: "Force-pushes are never allowed here. Create a new branch or use a normal push.",
                 pattern: /^git push --force.*$/,
@@ -35,7 +39,7 @@ describe("handleBashCommandPolicy", () => {
   });
 
   it("prompts for confirm rules and allows execution when approved", async () => {
-    const confirm = vi.fn(async () => true);
+    const confirm = vi.fn<NonNullable<CommandPolicyDeps["confirm"]>>().mockResolvedValue("approve");
 
     const result = await handleBashCommandPolicy(
       "kubectl delete pod api-123",
@@ -45,11 +49,14 @@ describe("handleBashCommandPolicy", () => {
           kind: "loaded",
           sourcePath: "/tmp/project/.pi/command-policy.json5",
           policy: {
+            resolved: true,
             version: 1,
+            downgrade: { confirm: [], allow: [] },
             block: [],
             confirm: [
               {
                 kind: "confirm",
+                source: "project",
                 match: "kubectl delete *",
                 note: "Double-check cluster, namespace, and target before continuing.",
                 pattern: /^kubectl delete .*$/,
@@ -71,6 +78,47 @@ describe("handleBashCommandPolicy", () => {
     });
   });
 
+  it("blocks an explanation request and requires fresh approval to retry the full command", async () => {
+    const command = "printf 'preview\\n' && rm build/output.log";
+    const ctx = { cwd: "/tmp/project", hasUI: true };
+    const confirm = vi.fn<NonNullable<CommandPolicyDeps["confirm"]>>()
+      .mockResolvedValueOnce("explain")
+      .mockResolvedValueOnce("deny")
+      .mockResolvedValueOnce("approve");
+    const deps = {
+      loadPolicy: (): PolicyLoadResult => ({
+        kind: "loaded",
+        sourcePath: "/tmp/project/.pi/command-policy.json5",
+        policy: {
+          resolved: true,
+          version: 1,
+          downgrade: { confirm: [], allow: [] },
+          block: [],
+          confirm: [{ kind: "confirm", source: "project", match: "rm *", pattern: /^rm .*$/ }],
+        },
+      }),
+      confirm,
+    };
+
+    const explanation = await handleBashCommandPolicy(command, ctx, deps);
+    expect(explanation).toEqual({
+      block: true,
+      reason: expect.stringContaining(
+        "Explain in chat what the full command does, why it is needed now, and what it may change. " +
+          "Then resubmit the exact same command in a new bash tool call to ask for approval again. Do not wait for a chat reply.",
+      ),
+    });
+
+    const denial = await handleBashCommandPolicy(command, ctx, deps);
+    expect(denial).toEqual({
+      block: true,
+      reason: expect.stringContaining("Do not retry the same command unchanged unless the user explicitly approves it."),
+    });
+
+    expect(await handleBashCommandPolicy(command, ctx, deps)).toBeUndefined();
+    expect(confirm.mock.calls.map(([request]) => request.fullCommand)).toEqual([command, command, command]);
+  });
+
   it("blocks confirm rules when no UI is available", async () => {
     const result = await handleBashCommandPolicy(
       "sudo systemctl restart nginx",
@@ -80,11 +128,14 @@ describe("handleBashCommandPolicy", () => {
           kind: "loaded",
           sourcePath: "/tmp/project/.pi/command-policy.json5",
           policy: {
+            resolved: true,
             version: 1,
+            downgrade: { confirm: [], allow: [] },
             block: [],
             confirm: [
               {
                 kind: "confirm",
+                source: "project",
                 match: "sudo *",
                 note: "Check whether elevated privileges are truly necessary.",
                 pattern: /^sudo .*$/,
@@ -103,7 +154,7 @@ describe("handleBashCommandPolicy", () => {
   });
 
   it("prompts for approval when a global block is downgraded to confirm by project policy", async () => {
-    const confirm = vi.fn(async () => true);
+    const confirm = vi.fn<NonNullable<CommandPolicyDeps["confirm"]>>().mockResolvedValue("approve");
 
     const result = await handleBashCommandPolicy(
       "pnpm add zod",

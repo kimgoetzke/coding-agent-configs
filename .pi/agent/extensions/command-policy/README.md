@@ -10,9 +10,13 @@ Global Pi extension that intercepts agent-initiated `bash` tool calls and classi
 
 ### Approval prompt
 
-Example approval prompt for a rule that matches `rm *` for `confirm`:
+When a command matches a `confirm` rule, choose one response:
 
-![Approval prompt screenshot](./screenshot-approval.png)
+- **Enter** or **y** — Approve once.
+- **Esc** or **n** — Deny.
+- **e** — Explain and ask again. This blocks the current call. The agent should explain in chat what the full command does, why it is needed and what it may change, then resubmit the same command for fresh approval. You do not need to reply in chat first.
+
+Approval applies to one call. The explanation does not grant approval, and other calls in the same batch follow their own policy decisions.
 
 Example `block` response with custom guidance note:
 

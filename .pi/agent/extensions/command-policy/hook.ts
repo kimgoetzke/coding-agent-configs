@@ -12,9 +12,11 @@ export interface CommandApprovalRequest {
   note?: string;
 }
 
+export type CommandApprovalDecision = "approve" | "deny" | "explain";
+
 export interface CommandPolicyDeps {
   loadPolicy?: (cwd: string) => PolicyLoadResult;
-  confirm?: (request: CommandApprovalRequest) => Promise<boolean>;
+  confirm?: (request: CommandApprovalRequest) => Promise<CommandApprovalDecision>;
   notify?: (message: string, level: "info" | "warning" | "error") => void;
 }
 
@@ -53,17 +55,19 @@ export async function handleBashCommandPolicy(
     return { block: true, reason };
   }
 
-  const approved = await deps.confirm({
+  const response = await deps.confirm({
     fullCommand: command,
     ruleMatch: decision.rule.match,
     atomicCommand: decision.atomicCommand,
     note: decision.rule.note,
   });
-  if (approved) {
+  if (response === "approve") {
     return undefined;
   }
 
-  const reason = formatConfirmDeniedReason(decision.rule.match, decision.atomicCommand, decision.rule.note);
+  const reason = response === "explain"
+    ? formatConfirmExplainReason(decision.rule.match, decision.atomicCommand, decision.rule.note)
+    : formatConfirmDeniedReason(decision.rule.match, decision.atomicCommand, decision.rule.note);
   deps.notify?.(reason, "warning");
   return { block: true, reason };
 }
@@ -100,6 +104,17 @@ export function formatConfirmUnavailableReason(ruleMatch: string, atomicCommand:
   return [
     `Command requires approval by command policy: matched confirm rule "${ruleMatch}" for atomic command "${atomicCommand}", but approval UI is unavailable in this mode.`,
     "Do not retry the same command unchanged.",
+    note ? `Approval hint: ${note}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function formatConfirmExplainReason(ruleMatch: string, atomicCommand: string, note?: string): string {
+  return [
+    `The user declined this command and requested an explanation. It did not run. Matched confirm rule "${ruleMatch}" for atomic command "${atomicCommand}".`,
+    "Explain in chat what the full command does, why it is needed now, and what it may change.",
+    "Then resubmit the exact same command in a new bash tool call to ask for approval again. Do not wait for a chat reply.",
     note ? `Approval hint: ${note}` : undefined,
   ]
     .filter(Boolean)

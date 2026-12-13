@@ -1,21 +1,9 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { showCommandApprovalDialog } from "./approval-dialog";
-import { formatConfirmPrompt, handleBashCommandPolicy, type CommandApprovalRequest } from "./hook";
+import { handleBashCommandPolicy } from "./hook";
 
 export default function (pi: ExtensionAPI) {
-  async function confirmWithCustomLayout(ctx: Pick<ExtensionContext, "ui">, request: CommandApprovalRequest): Promise<boolean> {
-    try {
-      return await showCommandApprovalDialog(ctx, request);
-    } catch {
-      return ctx.ui.confirm(
-        "Command policy approval required",
-        formatConfirmPrompt(request.fullCommand, request.ruleMatch, request.atomicCommand, request.note),
-      );
-    }
-  }
-
   pi.on("tool_call", async (event, ctx) => {
     if (!isToolCallEventType("bash", event)) {
       return undefined;
@@ -28,7 +16,7 @@ export default function (pi: ExtensionAPI) {
         hasUI: ctx.hasUI,
       },
       {
-        confirm: ctx.hasUI ? (request) => confirmWithCustomLayout(ctx, request) : undefined,
+        confirm: ctx.hasUI ? (request) => showCommandApprovalDialog(ctx, request) : undefined,
         notify: ctx.hasUI
           ? (message, level) => {
               ctx.ui.notify(message, level);

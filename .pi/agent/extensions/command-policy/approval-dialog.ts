@@ -2,15 +2,36 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import { Key, matchesKey, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-import type { CommandApprovalRequest } from "./hook";
+import { formatConfirmPrompt, type CommandApprovalDecision, type CommandApprovalRequest } from "./hook";
+
+const approvalLabels = {
+  deny: "Deny",
+  approve: "Approve once",
+  explain: "Explain and ask again",
+};
 
 export async function showCommandApprovalDialog(
-  ctx: Pick<ExtensionContext, "ui">,
+  ctx: Pick<ExtensionContext, "mode" | "ui">,
   request: CommandApprovalRequest,
-): Promise<boolean> {
-  return ctx.ui.custom<boolean>(
-    (tui, theme, _keybindings, done) => new CommandApprovalDialog(tui, theme, request, done),
+): Promise<CommandApprovalDecision> {
+  if (ctx.mode === "tui") {
+    try {
+      return await ctx.ui.custom<CommandApprovalDecision>(
+        (tui, theme, _keybindings, done) => new CommandApprovalDialog(tui, theme, request, done),
+      );
+    } catch {
+      // Use the standard selector if the custom component cannot open.
+    }
+  }
+
+  const choice = await ctx.ui.select(
+    formatConfirmPrompt(request.fullCommand, request.ruleMatch, request.atomicCommand, request.note),
+    Object.values(approvalLabels),
+    { blockedKind: "permission" },
   );
+  if (choice === approvalLabels.approve) return "approve";
+  if (choice === approvalLabels.explain) return "explain";
+  return "deny";
 }
 
 class CommandApprovalDialog implements Component {
@@ -21,12 +42,17 @@ class CommandApprovalDialog implements Component {
     private readonly tui: TUI,
     private readonly theme: Theme,
     private readonly request: CommandApprovalRequest,
-    private readonly done: (approved: boolean) => void,
+    private readonly done: (decision: CommandApprovalDecision) => void,
   ) {}
 
   handleInput(data: string): void {
     if (matchesKey(data, Key.enter) || data === "y" || data === "Y") {
-      this.done(true);
+      this.done("approve");
+      return;
+    }
+
+    if (data === "e" || data === "E") {
+      this.done("explain");
       return;
     }
 
@@ -36,7 +62,7 @@ class CommandApprovalDialog implements Component {
       data === "n" ||
       data === "N"
     ) {
-      this.done(false);
+      this.done("deny");
       return;
     }
 
@@ -135,22 +161,11 @@ class CommandApprovalDialog implements Component {
   }
 
   private renderActions(width: number): string[] {
-    const left = [
-      this.theme.bold("Esc"),
-      " ",
-      this.theme.fg("error", "Deny"),
-      this.theme.fg("dim", "  •  n deny"),
-    ].join("");
-
-    const right = [
-      this.theme.bold("Enter"),
-      " ",
-      this.theme.fg("warning", "Approve once"),
-      this.theme.fg("dim", "  •  y approve"),
-    ].join("");
-
-    const spacing = Math.max(2, width - visibleWidth(left) - visibleWidth(right));
-    return [left + " ".repeat(spacing) + right];
+    return [
+      `${this.theme.bold("Esc / n")}  ${this.theme.fg("error", approvalLabels.deny)}`,
+      `${this.theme.bold("Enter / y")}  ${this.theme.fg("warning", approvalLabels.approve)}`,
+      `${this.theme.bold("e")}  ${this.theme.fg("text", approvalLabels.explain)}`,
+    ].flatMap((action) => wrapTextWithAnsi(action, width));
   }
 
   private pad(text: string, width: number): string {
