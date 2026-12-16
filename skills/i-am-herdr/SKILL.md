@@ -34,6 +34,7 @@ This rule applies for the rest of the session, whether or not the user says "spi
 
 - run `herdr` commands, including reading worker panes
 - read and write the ledger file
+- re-read this skill's `SKILL.md`
 - talk to the user, including through the structured question tool
 
 Everything else goes to a worker. That includes `git`, reading or searching code, web searches, running builds and tests, working with any other external tools, and loading any other skill. It also includes looking things up so you can brief a worker. If you need information before you can write a brief, start a worker to fetch it (name it `<repo abbreviation>-scout-<topic>`), take the facts from its `RESULT:` line, then start the worker that does the task with those facts in its brief. If the user's request is unclear, ask the user rather than investigating.
@@ -55,7 +56,7 @@ The ledger is `~/.ai/session-ledger.jsonl`. Create it if it is missing. It holds
 
 ## On every invocation: reconcile
 
-Also reconcile after your context has been compacted. The ledger and Herdr are the record of what is running; the summary may have dropped details.
+Also reconcile after your context has been compacted, and re-read this skill's `SKILL.md` first. The summary may paraphrase its rules, such as the closing lines of a worker brief, or keep them from an older version of the file. The ledger and Herdr are the record of what is running; the summary may have dropped details.
 
 1. Run `herdr agent list`. Skip your own pane (`$HERDR_PANE_ID`).
 2. Remove any ledger line whose session is no longer listed, and tell the user which workers have gone.
@@ -76,7 +77,7 @@ Read a worker's output only when its status is `blocked`, `done` or `idle`, or w
 2. Create a tab there (`herdr tab create --workspace <id> --cwd <repo path> --label <name> --no-focus`). Start the worker with `herdr agent start <name> --kind <kind> --pane <pane_id>`. Name it `<repo abbreviation>-<topic>`, for example `sc-jwt-cache`.
 3. Send the session rename command with the worker's name as its first prompt, without `--wait`.
 4. Add the ledger line.
-5. Send the task as a watched prompt (see below). Include the goal, any ticket key, and these closing lines: "Run `git status --short` before you change anything, so you can later tell which uncommitted changes are yours. When you finish, or need a decision from the user, end your message with a line starting `RESULT:` or `QUESTION:` that summarises it in one sentence."
+5. Send the task as a watched prompt (see below). Include the goal, any ticket key, and these closing lines: "Run `git status --short` before you change anything, so you can later tell which uncommitted changes are yours. When you finish, or need a decision from the user, end your message with a line starting `RESULT:` or `QUESTION:` that summarises it in one sentence. If a skill you use says how to name or rename this session, do not ask the user to do it. Add a line starting `SESSION_NAME:` with that name to your message instead, and the orchestrator will rename the session."
 
 ## Bring in an outside session
 
@@ -98,6 +99,8 @@ herdr agent prompt <name> "<text>" --wait
 ```
 
 It waits until the worker starts working, then exits on the first `idle`, `done` or `blocked`. When it exits, read the worker and tell the user what it finished or what it is asking. The quickest way to read it is `herdr agent read <name> --source recent-unwrapped --lines 120 | grep -E "RESULT:|QUESTION:"`. Take the last match, because the prompts you sent also contain those words.
+
+Also grep that output for `SESSION_NAME:`. If the worker wrote such a line (not the one quoted in your brief) and its name differs from the session name you last sent, send the session rename command with it before any other prompt. This replaces the name from [Start a worker](#start-a-worker) with the one the worker's skill asked for. Keep the Herdr name unchanged, because your commands address the worker by it.
 
 Do not use `herdr agent wait <name> --until done` as the watcher: if the user has the worker's pane open, Herdr marks the finished turn as seen and the worker goes to `idle`, never `done`. `--until idle` fails too, because the worker is still `idle` straight after the prompt.
 
