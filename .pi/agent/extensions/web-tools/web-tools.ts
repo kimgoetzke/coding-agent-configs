@@ -8,7 +8,7 @@
  *   - fetch_content: fetches a URL, extracts clean prose via Readability, and returns
  *     it within the configured token budget.
  *     Rejects URLs not in the allow-list (must come from a prior web_search
- *     result or from a URL the user typed explicitly in the same turn).
+ *     result or a user prompt that started a run in this session).
  *
  * Configuration (optional): ~/.pi/agent/web-tools.json
  *   {
@@ -19,7 +19,7 @@
  *   }
  *
  * Lifecycle hooks:
- *   - session_start (fresh reasons): clears the allow-list
+ *   - session_start (fresh reasons): clears the allow-list and default query
  *   - before_agent_start: seeds the allow-list from URLs in the user prompt
  *
  * Rendering: both tools support Ctrl+O expand showing provider, model, and a
@@ -182,7 +182,7 @@ export default function (pi: ExtensionAPI) {
   const { config, warning: configWarning } = loadConfig();
   if (configWarning) console.warn(configWarning);
 
-  let lastAgentPrompt = "";
+  let lastUserPrompt = "";
   // undefined = not yet probed; null = probed but unavailable; ResolvedModel = ready to use
   let resolvedCheapModel: ResolvedModel | null | undefined = undefined;
 
@@ -191,6 +191,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (event: { reason: string }) => {
     if (FRESH_SESSION_REASONS.has(event.reason)) {
       clear();
+      lastUserPrompt = "";
       clearCloneCache();
       if (jsRenderingEnabled) void closeBrowserSession();
       resolvedCheapModel = undefined;
@@ -198,9 +199,11 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   });
 
-  pi.on("before_agent_start", (event: { prompt: string }) => {
+  pi.on("before_agent_start", (event) => {
+    // Custom messages can start runs, but cannot grant URL access or replace the user's query.
+    if (event.messageType !== "user") return;
     addUrlsFromText(event.prompt);
-    lastAgentPrompt = cleanPromptForQuery(event.prompt);
+    lastUserPrompt = cleanPromptForQuery(event.prompt);
     if (jsRenderingEnabled) prewarmBrowserSession();
     return undefined;
   });
@@ -363,7 +366,7 @@ export default function (pi: ExtensionAPI) {
         MAX_TOKENS_CAP,
       );
       const queryFilterSource: "explicit" | "prompt" = params.query != null ? "explicit" : "prompt";
-      const effectiveQuery = params.query ?? lastAgentPrompt;
+      const effectiveQuery = params.query ?? lastUserPrompt;
       const detailQuery = modeDecision.effectiveMode === "summary" ? effectiveQuery || null : null;
 
       reportProgress(onUpdate, `fetch_content: approved; mode ${modeDecision.effectiveMode}`, {

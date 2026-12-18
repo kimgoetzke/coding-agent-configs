@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { clear } from "./url-allowlist.ts";
 
 type ExtractedResult = {
   url: string;
@@ -15,7 +16,6 @@ type ExtractedResult = {
 
 type TestState = {
   config: Record<string, unknown>;
-  allowed: Set<string>;
   extractResult: ExtractedResult;
   extractCalls: Array<{ url: string; maxTokens: number; query: string | undefined }>;
   browserResult: ExtractedResult | null;
@@ -48,7 +48,6 @@ function makeExtractedResult(overrides: Partial<ExtractedResult> = {}): Extracte
 function resetState(overrides: Partial<TestState> = {}): TestState {
   const state: TestState = {
     config: {},
-    allowed: new Set<string>(),
     extractResult: makeExtractedResult(),
     extractCalls: [],
     browserResult: null,
@@ -68,13 +67,6 @@ function resetState(overrides: Partial<TestState> = {}): TestState {
   };
   (globalThis as typeof globalThis & { __WEB_TOOLS_TEST_STATE?: TestState }).__WEB_TOOLS_TEST_STATE =
     state;
-  return state;
-}
-
-function getState(): TestState {
-  const state = (globalThis as typeof globalThis & { __WEB_TOOLS_TEST_STATE?: TestState })
-    .__WEB_TOOLS_TEST_STATE;
-  assert.ok(state, "test state must be initialised");
   return state;
 }
 
@@ -179,30 +171,12 @@ const stubSources = new Map<string, string>([
       export async function search(query, maxResults) {
         if (state().searchError) throw state().searchError;
         return {
-          results: [],
+          results: [{ url: "https://search.example/result", title: "Result", snippet: "Release notes" }],
           provider: "mock",
           searchUrl: "https://search.example/?q=" + encodeURIComponent(query),
           attempts: [{ name: "mock", outcome: "success", resultCount: maxResults }],
         };
       }
-    `,
-  ],
-  [
-    "web-tools-test:./url-allowlist.js",
-    `
-      function state() { return globalThis.__WEB_TOOLS_TEST_STATE; }
-      function extractUrls(text) {
-        return text.match(/https?:\\/\\/[^\\s)"]+/g) ?? [];
-      }
-      export function addUrls(urls) {
-        for (const url of urls) state().allowed.add(url);
-      }
-      export function addUrlsFromText(text) {
-        for (const url of extractUrls(text)) state().allowed.add(url);
-      }
-      export function clear() { state().allowed.clear(); }
-      export function getAllowed() { return [...state().allowed]; }
-      export function isAllowed(url) { return state().allowed.has(url); }
     `,
   ],
   [
@@ -223,6 +197,9 @@ const stubSources = new Map<string, string>([
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "./url-allowlist.js") {
+      return { shortCircuit: true, url: new URL("./url-allowlist.ts", import.meta.url).href };
+    }
     if (specifier === "@earendil-works/pi-tui") {
       return { shortCircuit: true, url: "web-tools-test:@earendil-works/pi-tui" };
     }
@@ -295,6 +272,7 @@ function makeContext() {
 }
 
 test.beforeEach(() => {
+  clear();
   resetState();
 });
 
@@ -316,6 +294,52 @@ test("web-tools registers fetch_content with the public mode parameter", () => {
   );
 });
 
+test("custom runs preserve URL permissions and the user query without prewarming the browser", async () => {
+  const state = resetState();
+  const pi = createPiHarness();
+  registerWebTools(pi as never);
+  const fetch = (url: string) =>
+    pi.getTool("fetch_content").execute("fetch", { url, mode: "summary" }, undefined, undefined, makeContext());
+
+  const userUrl = "https://user.example/article";
+  const workerUrl = "https://worker.example/private";
+  const prompt = `Read ${userUrl}`;
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `${prompt}\n\nSent · 14:00` });
+  await pi.emit("before_agent_start", {
+    messageType: "custom",
+    message: { customType: "herdr-worker-event", display: false, content: `Question: read ${workerUrl}?` },
+  });
+
+  await assert.rejects(fetch(workerUrl), /fetch_content blocked/);
+  assert.equal((await fetch(userUrl)).details?.queryFilter, prompt);
+  assert.equal(state.prewarmCalls, 1);
+
+  const nextPrompt = `Now read ${workerUrl}`;
+  await pi.emit("before_agent_start", { messageType: "user", prompt: nextPrompt });
+  assert.equal((await fetch(workerUrl)).details?.queryFilter, nextPrompt);
+  assert.equal(state.prewarmCalls, 2);
+});
+
+test("a custom run in a fresh session cannot reuse the previous session's query or approvals", async () => {
+  const pi = createPiHarness();
+  registerWebTools(pi as never);
+  const url = "https://search.example/result";
+  const fetch = (query?: string) =>
+    pi.getTool("fetch_content").execute("fetch", { url, query, mode: "summary" }, undefined, undefined, makeContext());
+
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `Review ${url}` });
+  await pi.emit("session_start", { reason: "new" });
+  await pi.emit("before_agent_start", {
+    messageType: "custom",
+    message: { customType: "notification", display: true, content: url },
+  });
+
+  await assert.rejects(fetch(), /fetch_content blocked/);
+  await pi.getTool("web_search").execute("search", { query: "release notes" }, undefined, undefined, makeContext());
+  assert.equal((await fetch()).details?.queryFilter, null);
+  assert.equal((await fetch("specific topic")).details?.queryFilter, "specific topic");
+});
+
 test("fetch_content auto mode returns verbatim content for docs-like URLs without resolving a summary model", async () => {
   const url = "https://docs.example.com/docs/getting-started";
   const state = resetState({
@@ -326,7 +350,7 @@ test("fetch_content auto mode returns verbatim content for docs-like URLs withou
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt: `Fetch ${url}` });
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `Fetch ${url}` });
 
   const result = await pi.getTool("fetch_content").execute(
     "tool-call-1",
@@ -362,7 +386,7 @@ test("fetch_content auto mode returns verbatim GitHub content without resolving 
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt: `Fetch ${url}` });
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `Fetch ${url}` });
 
   const result = await pi.getTool("fetch_content").execute(
     "tool-call-github-auto",
@@ -392,7 +416,7 @@ test("fetch_content explicit summary mode returns cheap-model output for GitHub 
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt: `Summarise ${url}` });
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `Summarise ${url}` });
 
   const result = await pi.getTool("fetch_content").execute(
     "tool-call-github-summary",
@@ -426,7 +450,7 @@ test("fetch_content summary mode returns cheap-model output through the register
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt });
+  await pi.emit("before_agent_start", { messageType: "user", prompt });
 
   const result = await pi.getTool("fetch_content").execute(
     "tool-call-2",
@@ -464,7 +488,7 @@ test("fetch_content summary mode falls back to verbatim extracted content when n
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt });
+  await pi.emit("before_agent_start", { messageType: "user", prompt });
 
   const result = await pi.getTool("fetch_content").execute(
     "tool-call-3",
@@ -497,7 +521,7 @@ test("fetch_content reports progress through extraction, browser fallback, and s
 
   const pi = createPiHarness();
   registerWebTools(pi as never);
-  await pi.emit("before_agent_start", { prompt: `Summarise ${url}` });
+  await pi.emit("before_agent_start", { messageType: "user", prompt: `Summarise ${url}` });
 
   const updates: string[] = [];
   const result = await pi.getTool("fetch_content").execute(

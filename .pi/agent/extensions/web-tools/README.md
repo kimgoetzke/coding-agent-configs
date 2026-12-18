@@ -4,6 +4,8 @@ Registers two LLM-callable tools — `web_search` and `fetch_content` — that g
 
 ## Installation
 
+Use Pi 1.2.0 or later. Earlier versions lack the `before_agent_start.messageType` field that distinguishes user prompts from custom messages.
+
 **Step 1:** Copy this folder into your Pi config:
 
 ```bash
@@ -153,9 +155,11 @@ Use `forceVerbatimContentFetch` in config to add more `host`, `subdomain`, or `p
 A URL is allowed when any of the following is true:
 
 - It was returned by a prior `web_search` call in the current session
-- It appeared verbatim in the user's most recent message
+- It appeared in a prompt that started a user run in the current session. Pi includes expanded prompts and `pi.sendUserMessage()` here.
 
-The allow-list is cleared at the start of each fresh Pi session (`startup`, `new`, `resume`, `fork`).
+Custom messages, including Herdr worker notices, never grant URL access or change the default query. If a follow-up changes topic, pass an explicit `query` rather than reusing the last user prompt.
+
+A fresh Pi session (`startup`, `new`, `resume`, `fork`) clears both the allow-list and the default query.
 
 **Limit:** the allow-list only enforces exact URL matching (with normalisation for trailing slashes, default ports, and fragments). It does not prevent the agent from fetching a previously allowed URL that now serves attacker-controlled content — redirect chains and link-following are not tracked.
 
