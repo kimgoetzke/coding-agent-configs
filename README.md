@@ -149,6 +149,7 @@ If you use Pi, the starter extensions included in this repo are:
 | `command-policy`          | Configurable allow/deny list for shell commands the agent may run                                    |
 | `conversation-statusline` | Shows session info in the Pi status line                                                             |
 | `footer-statusline`       | Improves the footer status line                                                                      |
+| `herdr-monitor`           | Wakes the Pi orchestrator for results, questions, blocks and errors, not routine worker activity      |
 | `message-timestamps`      | Annotates messages with timestamps                                                                   |
 | `subagent-support`        | Delegates work to isolated Pi subprocesses, each with its own context window                         |
 | `usage-statistics`        | Tracks and displays token usage across sessions, accessible via /usage                               |
