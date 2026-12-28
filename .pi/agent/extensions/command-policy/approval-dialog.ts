@@ -18,6 +18,7 @@ export async function showCommandApprovalDialog(
     try {
       return await ctx.ui.custom<CommandApprovalDecision>(
         (tui, theme, _keybindings, done) => new CommandApprovalDialog(tui, theme, request, done),
+        { blocked: { kind: "permission", message: "Command approval required" } },
       );
     } catch {
       // Use the standard selector if the custom component cannot open.

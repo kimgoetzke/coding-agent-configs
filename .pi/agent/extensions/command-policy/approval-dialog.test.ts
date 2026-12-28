@@ -25,6 +25,17 @@ function makeContext(mode: ExtensionContext["mode"]) {
 }
 
 describe("command approval prompt", () => {
+  it("reports a pending permission without exposing the command in terminal status", async () => {
+    const { ctx, custom } = makeContext("tui");
+    custom.mockResolvedValue("deny");
+
+    await showCommandApprovalDialog(ctx, request);
+
+    expect(custom).toHaveBeenCalledWith(expect.any(Function), {
+      blocked: { kind: "permission", message: "Command approval required" },
+    });
+  });
+
   it.each([
     ["e", "explain"],
     ["E", "explain"],
