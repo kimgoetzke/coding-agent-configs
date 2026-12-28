@@ -12,8 +12,8 @@ For adoption read `terminal_title_stripped` and `herdr agent read <pane_id> --so
 
 1. Find the repository folder name in `herdr workspace list` by `label`. For duplicate labels prefer the workspace already hosting an agent in that repository. If ambiguous, ask.
 2. For an existing workspace use `herdr tab create --workspace <id> --cwd <repo path> --label <name> --no-focus`. Otherwise use `herdr workspace create --cwd <repo path> --label <repo> --no-focus` and reuse its first tab.
-3. Run `herdr agent start <name> --kind <kind> --pane <returned pane_id> --timeout 60000`. For imports append `-- --session <path|id>` (Pi) or `-- --resume <id>` (Claude Code). Check `.agent_session.kind`: compare IDs with IDs and paths with paths. If Pi reports a path for a requested ID, verify the full ID in the transcript filename or ask the user to confirm.
-4. Send the harness rename command first. For all renames use `herdr agent prompt <target> "<command>"` **without** `--wait`; renames start no turn. Record the worker, then send new work as a watched prompt below.
+3. Run `herdr agent start <name> --kind <kind> --pane <returned pane_id> --timeout 60000`. For new Pi workers append `-- --name <name>`. For imports append instead `-- --session <path|id>` (Pi) or `-- --resume <id>` (Claude Code). Check `.agent_session.kind`: compare IDs with IDs and paths with paths. If Pi reports a path for a requested ID, verify the full ID in the transcript filename or ask the user to confirm.
+4. Only new non-Pi workers need an initial harness rename if supported. For later renames and the orchestrator's own session use `herdr agent prompt <target> "<command>"` **without** `--wait`; renames start no turn. Record the worker, then send new work as a watched prompt below.
 
 ## Watch and relay
 

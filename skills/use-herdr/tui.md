@@ -3,7 +3,7 @@
 Run `herdr --skill` and follow the installed guide. Verify the caller with `herdr pane current --current`. Use the returned pane ID, not the focused pane. A move can leave `$HERDR_PANE_ID` stale.
 
 - A request to work in another repository counts as a request for a different location. Use `herdr tab create --cwd <repo path> --no-focus`.
-- Pass `--timeout 60000` to `herdr agent start` (milliseconds).
+- Pass `--timeout 60000` to `herdr agent start` (milliseconds). For a new Pi worker, put Pi's arguments after `--`: `herdr agent start "$name" --kind pi --pane "$pane" --timeout 60000 -- --name "$name"`.
 
 ## Windows
 
@@ -21,4 +21,4 @@ Only outside Herdr, for a requested Windows tab. `wt.exe` cannot send follow-ups
 wt.exe -w 0 new-tab --title "<label>" -d "<repo path>" pwsh -NoExit -Command "<agent> '<prompt>'"
 ```
 
-Escape `;` as `\;` inside the prompt because `wt` treats it as a command separator.
+For a new Pi worker replace `<agent>` with `pi --name '<label>'`. Escape `;` as `\;` inside the prompt because `wt` treats it as a command separator.

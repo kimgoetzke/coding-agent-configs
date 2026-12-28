@@ -14,11 +14,11 @@ herdr-app do space.new --name "$project" --folder "$repo" --tab "$name" --focus 
 herdr-app do pane.split --pane "$pane" --direction right
 ```
 
-Use a named tab for another repository. Create a space only when requested or following an explicit orchestration workflow. To launch an interactive agent in a new tab or space, add `--argv '["pi"]' --task "$brief"` (substitute the requested agent). For a split use `--argv` and wait for readiness before sending. For Codex include `--no-daemon` in the argument list on every launch. Confirm the returned `.terminal` in `herdr-app ls` and `hc get`; creation alone proves neither readiness nor task delivery.
+Use a named tab for another repository. Create a space only when requested or following an explicit orchestration workflow. For a new Pi worker, build the argument array with `argv=$(jq -cn --arg name "$name" '["pi","--name",$name]')`. Add `--argv "$argv" --task "$brief"` to a tab or space launch. For a split use `--argv "$argv"` and wait for readiness before sending. For other agents substitute their own arguments. For Codex include `--no-daemon` in the argument list on every launch. Confirm the returned `.terminal` in `herdr-app ls` and `hc get`; creation alone proves neither readiness nor task delivery.
 
 ## Terminals and agents
 
-- For background work without a visible tab, use `hc run --bg --name "$name" --cwd "$repo" pi "$brief"`. Children normally end with their parent.
+- For background work without a visible tab, use `hc run --bg --name "$name" --cwd "$repo" -- pi --name "$name" "$brief"`. Children normally end with their parent.
 - For any launch, `first_message.sent == false` means the task was **not sent**. Inspect `hc read`, resolve readiness, then send once. If delivery is uncertain, do not resend.
 - `hc ls --json` lists **all** live terminals under `.terminals`, including unrelated shells. `hc get <address> --json` gives `.status.app`, `.status.state`, `.turn` and `.foreground.cwd` (current folder, unlike `.cwd`). Missing status is not idle.
 - For an idle or done agent, `hc send --wait <address> "<prompt>"` submits and waits. `hc wait <address>` observes without sending. Use `hc wait --children all` only for actual children. One wait per tool call, no sleep or polling. Timeouts are in **seconds**. On `message`, end the tool call to receive it. On timeout or `not_started`, check status and delivery before deciding what to do.
