@@ -1,6 +1,6 @@
 # Orchestrate on Desktop
 
-Use the terminal and layout commands in `use-herdr`'s Desktop reference. Do not use the TUI's `herdr_monitor`, even if installed.
+Use the terminal and layout commands in `use-herdr`'s Desktop reference.
 
 ## Identify and reconcile
 
@@ -13,8 +13,8 @@ Use the terminal and layout commands in `use-herdr`'s Desktop reference. Do not 
 
 `/new` and `/resume` can change conversations without changing the PID. Verify `session.pi_id` before attributing a reply and immediately before each task, rename or closure, even after approval.
 
-1. Require matching process fields and an `idle` or `done` Pi prompt without a draft or dialog. Never probe on passive adoption. Treat legacy entries without `pi_id` as unverified, not `spawned`. For adopted or unverified workers get permission to check and confirm the intended conversation before binding its ID.
-2. Compare `hc read <address> --lines 120` before and after `hc send <address> /session` (no `--wait`; `started: false` is normal). Use only the full `ID:` from a **new** `Session Info` block. Stop if missing, stale or ambiguous.
+1. Require matching process fields. Read `hc get <address> --json` and parse the JSON string in `.labels["pi.monitor"]`. Require its `pid` to match `.foreground.pid`. Its `id` is the Pi conversation ID. Never grant spawned privileges to legacy entries without `pi_id`.
+2. Only if the worker lacks the extension, use `hc send <address> /session` at an idle or done prompt with no draft or dialog. Require a fresh `Session Info` block in `hc read` and use the full `ID:`. Never send this on passive adoption. Get permission before probing adopted workers. Stop on a stale or ambiguous identity.
 3. If the ID differs, cancel pending actions and watches. Report the switch and record the replacement as `adopted` without carrying over goals, approvals or auto-close rights.
 
 ## Launch
@@ -23,20 +23,22 @@ Match a local space by `.folder` in `herdr-app ls`, not the selected tab. If sev
 
 Track the returned address immediately. Verify the agent kind and current folder. Relay any startup dialog.
 
-- New Pi worker: use `--argv '["pi"]'` **without** `--task`. At the first idle prompt, record the process fields and fresh `/session` ID as `session.pi_id`, then send the brief once with `hc send --if idle <address> "$brief"`. Never infer the original ID from a later reply.
+- New Pi worker: use `--argv '["pi"]'` **without** `--task`. At the first idle prompt, record the process fields and Pi ID (`session.pi_id`), then send the brief once as below. Never infer the original ID from a later reply.
 - Other new workers: include `--task "$brief"` at launch. Record their identity and check delivery as in `use-herdr`.
-- Import: put resume arguments in `--argv` and omit `--task`. For Pi use `--session <path|id>` and verify the requested path or ID against fresh `Session Info` before saving the full ID as `adopted`. For other agents confirm the resumed session from their output or with the user.
+- Import: put resume arguments in `--argv` and omit `--task`. For Pi use `--session <path|id>` and verify the requested path or ID against the label's `file` or `id`, or fresh `Session Info` before saving the full ID as `adopted`. For other agents confirm the resumed session from their output or with the user.
 
 Use the tab name immediately. After the first settled turn, send the harness rename with `hc send <address> "<command>"` without `--wait`, unless the worker supplied a different `SESSION_NAME:` (use that instead). Never rename a busy or blocked session.
 
 ## Watch and relay
 
-Desktop tabs launched by the app need not be your children. Do not rely on parent notifications or `hc wait --children` for them.
+For a Pi worker with a verified `pi.monitor` label and transcript, use `herdr_monitor` when available. Target its terminal address, not its tab name or pane. Pass the ledger's `session.pi_id` as `sessionId` for prompts and watches.
 
-- Give spawned workers your **literal** address, app and foreground PID, not the worker's `$HC_TERMINAL_ID`. Include: “Before finishing, check `hc get <orchestrator-address>`. Only if the app and foreground PID still match and the state is idle or working, send a short report with `hc send --if <observed-state> <orchestrator-address> "<report>"`. Pass the report as one quoted argument. Otherwise leave it in your reply. Never retry a failed notification.” A report is a cue to check the worker, not proof of completion.
-- Use `hc wait <address>` for a `working` agent, not as a persistent watch. For idle agents offer a later status check. Use `hc send --wait <address> "<text>"` for authorised follow-ups. Run waits in the background with a completion callback, otherwise in the foreground. Don't promise automatic wake-ups.
-- On return inspect `hc get` and `hc read`. Verify a new turn or actual reply: initial `idle` is not completion. Handle `blocked`, `error` and unexpected exit explicitly. Do not send an adopted worker a reporting instruction just to watch it.
+- `action: "prompt"`, `target`, `sessionId`, `prompt` submits once and watches. End the turn. Never add a second watcher, a reverse `hc send` report or an automatic retry.
+- `action: "status"` shows restored watches. Use `action: "watch"` to recover a missing watch or observe an adopted worker by request (`reportUnmarked: true` for a status card without a marker). Use `action: "unwatch"` before closing or dropping a replaced session.
+- Check current identity and state on notifications. Report blocks, errors and paused watches. A notice does not authorise input.
+
+Without the monitor, send authorised tasks with `hc send --wait <address> "<text>"`. Use `hc wait <address>` for working agents, not as a persistent watch. App tabs need not be your children. Inspect `hc get` and `hc read` on return; initial idle is not completion. Offer later checks for idle workers.
 
 ## Close
 
-Check the current pane mapping and dependent children. Stop if closure could end anything else. Recheck identity, including a fresh `/session` match for Pi, immediately before closing. For a visible worker close only its pane with `herdr-app do pane.close --pane <pane_id>`, never the whole space. If hidden, get explicit confirmation before using `hc kill <address>`. Verify the exit with `hc` before removing the entry.
+Check the current pane mapping and dependent children. Stop if closure could end anything else. Recheck identity, including a fresh Pi conversation ID match, immediately before closing. For a visible worker close only its pane with `herdr-app do pane.close --pane <pane_id>`, never the whole space. If hidden, get explicit confirmation before using `hc kill <address>`. Verify the exit with `hc` before removing the entry.

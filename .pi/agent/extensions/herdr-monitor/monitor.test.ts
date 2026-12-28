@@ -37,7 +37,7 @@ function fixture() {
     prompt: async (_target, message, signal) => {
       sent.push(message);
       move('working', 2);
-      return herdr.wait(agent.pane_id, ['idle', 'done', 'blocked'], signal);
+      return herdr.wait(agent, ['idle', 'done', 'blocked'], signal);
     },
     reply: async () => read === undefined ? undefined : { id: `reply-${agent.completion_seq}`, text: read },
   };
@@ -127,7 +127,7 @@ test('quiet idle periods re-arm without reporting old results', async (t) => {
   await delay(0);
   f.move('idle', 3, 'Waiting for the background job');
   await delay(10);
-  assert.deepEqual(f.cards, []);
+  assert.equal(f.cards.length, 0);
   f.move('working', 4);
   await delay(0);
   f.move('done', 5, '**RESULT:** Background job finished');

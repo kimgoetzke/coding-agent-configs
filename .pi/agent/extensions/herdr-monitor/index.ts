@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
+import { createDesktop, selectBackend } from './desktop.ts';
 import { bridgeDialogs, deliver } from './delivery.ts';
 import { compactText, createHerdr } from './herdr.ts';
 import { Monitor, type Notice, type Watch } from './monitor.ts';
@@ -9,6 +10,7 @@ const STATE = 'herdr-monitor-watch';
 const CARD = 'herdr-monitor-card';
 
 interface SavedWatch {
+  backend?: 'desktop' | 'tui';
   owner: string;
   record: Watch;
 }
@@ -18,11 +20,15 @@ function noticeText(notice: Notice): string {
 }
 
 export default function herdrMonitor(pi: ExtensionAPI) {
-  const self = process.env.HERDR_PANE_ID;
-  if (process.env.HERDR_ENV !== '1' || !self) return;
-  bridgeDialogs(pi);
-  const herdr = createHerdr((args, options) => pi.exec('herdr', args, options));
+  const backend = selectBackend(process.env);
+  if (!backend) return;
+  const { self, kind } = backend;
+  const desktop = backend.kind === 'desktop'
+    ? createDesktop(backend.socket, (args, options) => pi.exec('hc', args, options)) : undefined;
+  if (!desktop) bridgeDialogs(pi);
+  const herdr = desktop ?? createHerdr((args, options) => pi.exec('herdr', args, options));
   let monitor: Monitor | undefined;
+  let unpublish: (() => Promise<void>) | undefined;
 
   pi.registerEntryRenderer<Notice>(CARD, (entry, _options, theme) => {
     if (!entry.data) return undefined;
@@ -32,8 +38,12 @@ export default function herdrMonitor(pi: ExtensionAPI) {
   pi.on('session_start', async (_event, ctx) => {
     if (!ctx.hasUI) return;
     const owner = ctx.sessionManager.getSessionId();
+    if (desktop && ctx.mode === 'tui') {
+      try { unpublish = await desktop.publish(self, owner, ctx.sessionManager.getSessionFile()); }
+      catch (error) { ctx.ui.notify(`Herdr session registration failed: ${compactText(String(error))}`, 'warning'); }
+    }
     const current = new Monitor(herdr, self, {
-      save: (record) => pi.appendEntry<SavedWatch>(STATE, { owner, record }),
+      save: (record) => pi.appendEntry<SavedWatch>(STATE, { backend: kind, owner, record }),
       show: (notice) => {
         pi.appendEntry<Notice>(CARD, notice);
         ctx.ui.notify(noticeText(notice), ['result', 'settled'].includes(notice.kind) ? 'info' : 'warning');
@@ -45,7 +55,7 @@ export default function herdrMonitor(pi: ExtensionAPI) {
     const records = ctx.sessionManager.getEntries().flatMap((entry) => {
       if (entry.type !== 'custom' || entry.customType !== STATE) return [];
       const saved = entry.data as SavedWatch | undefined;
-      return saved?.owner === owner ? [saved.record] : [];
+      return saved?.owner === owner && (saved.backend ?? 'tui') === kind ? [saved.record] : [];
     });
     try { await current.restore(records); }
     catch (error) {
@@ -53,9 +63,11 @@ export default function herdrMonitor(pi: ExtensionAPI) {
     }
   });
 
-  pi.on('session_shutdown', () => {
+  pi.on('session_shutdown', async (event) => {
     monitor?.dispose();
     monitor = undefined;
+    if (event.reason !== 'reload' && event.reason !== 'quit') await unpublish?.();
+    unpublish = undefined;
   });
 
   const requireMonitor = () => {
@@ -70,7 +82,7 @@ export default function herdrMonitor(pi: ExtensionAPI) {
   };
 
   pi.registerCommand('herdr-watch', {
-    description: 'Watch an existing Herdr worker by name or pane ID without prompting it',
+    description: 'Watch a Herdr worker by name, pane ID or Desktop terminal address without prompting it',
     handler: async (args, ctx) => display(ctx, async () => `Watching ${await requireMonitor().watch(args.trim(), undefined, true)}.`),
   });
   pi.registerCommand('herdr-unwatch', {
@@ -88,22 +100,23 @@ export default function herdrMonitor(pi: ExtensionAPI) {
     description: 'Watch or unwatch a Herdr worker, submit an authorised watched prompt, or show status. Results, questions, blocks and errors wake Pi.',
     parameters: Type.Object({
       action: Type.Union([Type.Literal('watch'), Type.Literal('prompt'), Type.Literal('unwatch'), Type.Literal('status')]),
-      target: Type.Optional(Type.String({ description: 'Herdr agent name or pane ID' })),
+      target: Type.Optional(Type.String({ description: 'Herdr name, pane ID or Desktop terminal address (e.g. t2)' })),
+      sessionId: Type.Optional(Type.String({ description: 'Expected Pi conversation ID for Desktop watch or prompt' })),
       prompt: Type.Optional(Type.String({ description: 'Task to send for action prompt only' })),
       reportUnmarked: Type.Optional(Type.Boolean({ description: 'Report unmarked turn completions for an existing worker, such as an adopted Pi session' })),
     }),
     executionMode: 'sequential',
-    async execute(_id, { action, target, prompt, reportUnmarked }) {
-      if (action !== 'status' && !target?.trim()) throw new Error('Provide a Herdr agent name or pane ID.');
+    async execute(_id, { action, target, prompt, reportUnmarked, sessionId }) {
+      if (action !== 'status' && !target?.trim()) throw new Error('Provide a Herdr worker name, pane ID or terminal address.');
       if (action === 'prompt' && !prompt?.trim()) throw new Error('Provide the authorised worker prompt.');
       const worker = target?.trim() ?? '';
       let text: string;
       switch (action) {
         case 'status': text = await status(); break;
         case 'unwatch': text = unwatch(worker); break;
-        case 'watch': text = `Watching ${await requireMonitor().watch(worker, undefined, reportUnmarked)}.`; break;
+        case 'watch': text = `Watching ${await requireMonitor().watch(worker, undefined, reportUnmarked, sessionId)}.`; break;
         case 'prompt': {
-          const label = await requireMonitor().watch(worker, prompt);
+          const label = await requireMonitor().watch(worker, prompt, false, sessionId);
           text = `Prompt submission started for ${label}. Herdr will report any failure; do not resubmit automatically.`;
         }
       }

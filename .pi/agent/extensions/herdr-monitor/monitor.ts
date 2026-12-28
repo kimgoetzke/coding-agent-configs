@@ -9,6 +9,7 @@ export interface Notice {
 
 export interface Watch {
   session: string;
+  address?: string;
   label: string;
   enabled: boolean;
   reportUnmarked?: boolean;
@@ -38,7 +39,7 @@ function isSettled(status: Status): boolean {
 function nextStates(status: Status): Status[] {
   switch (status) {
     case 'working': return settled;
-    case 'idle': case 'done': return ['working', 'blocked'];
+    case 'idle': case 'done': case 'error': return ['working', 'blocked'];
     case 'blocked': return ['working', 'idle', 'done'];
     case 'unknown': return ['working', ...settled];
   }
@@ -68,31 +69,36 @@ export class Monitor {
 
   async restore(records: Watch[]): Promise<void> {
     for (const record of records) {
-      if (record.enabled) this.watches.set(record.session, { record: { ...record } });
+      if (record.enabled) this.watches.set(record.session, { record: { ...record }, pane: record.address });
       else this.watches.delete(record.session);
     }
     if (this.watches.size === 0) return;
-    const agents = await this.herdr.list(this.lifetime.signal);
+    const agents = await this.herdr.list(this.lifetime.signal, [...this.watches.keys()]);
     for (const [session, watch] of this.watches) {
       const agent = this.find(agents, session);
       if (agent && !watch.controller) this.start(watch, agent);
     }
   }
 
-  async watch(target: string, prompt?: string, reportUnmarked = false): Promise<string> {
+  async watch(target: string, prompt?: string, reportUnmarked = false, sessionId?: string): Promise<string> {
     if (!/^(?:[a-z][a-z0-9_-]{0,31}|w[0-9A-Za-z]+:p[0-9A-Za-z]+)$/.test(target)) {
-      throw new Error('Use a Herdr agent name or pane ID.');
+      throw new Error('Use a Herdr name, pane ID or Desktop terminal address.');
     }
     const agent = await this.herdr.get(target, this.lifetime.signal);
     this.lifetime.signal.throwIfAborted();
     const session = agent.agent_session?.value;
     if (!session || agent.pane_id === this.self) throw new Error('Select another agent with a reported session ID.');
+    const address = agent.agent_session?.kind === 'desktop' ? agent.pane_id : undefined;
+    if (address && [...this.watches.values()].some(({ record }) => record.address === address && record.session !== session)) {
+      throw new Error('Desktop session changed. Check the worker and unwatch the previous session first.');
+    }
+    if (sessionId && agent.piSession?.id !== sessionId) throw new Error('Pi session changed. Check the worker before continuing.');
     if (prompt !== undefined && !isSettled(agent.agent_status)) throw new Error('Only prompt an idle or done worker.');
 
     const label = compactText(agent.name ?? agent.pane_id);
     let watch = this.watches.get(session);
     if (!watch) {
-      watch = { record: { session, label, enabled: true, reportUnmarked } };
+      watch = { record: { session, address, label, enabled: true, reportUnmarked } };
       // Opt in from now, not from the worker's last completed turn.
       if (isSettled(agent.agent_status)) watch.record.completed = agent.completion_seq ?? agent.state_change_seq;
       if (agent.completion_seq !== undefined && agent.agent_status !== 'working') {
@@ -122,7 +128,7 @@ export class Monitor {
   async status(): Promise<string[]> {
     if (this.watches.size === 0) return [];
     // A prompt wait only returns when work stops, so the initial snapshot can be hours old.
-    const agents = await this.herdr.list(this.lifetime.signal);
+    const agents = await this.herdr.list(this.lifetime.signal, [...this.watches.keys()]);
     return [...this.watches.values()].map(({ record, controller }) => {
       const agent = this.find(agents, record.session);
       const pane = agent?.pane_id;
@@ -149,7 +155,8 @@ export class Monitor {
     watch.pane = agent.pane_id;
     void this.track(watch, agent, controller.signal, prompt).catch((error: unknown) => {
       if (controller.signal.aborted) return;
-      this.publish(watch, { kind: 'warning', text: `${compactText(String(error))} Use /herdr-watch to retry.` });
+      const hint = watch.record.address ? 'Check the session before re-arming.' : 'Use /herdr-watch to retry.';
+      this.publish(watch, { kind: 'warning', text: `${compactText(String(error))} ${hint}` });
     }).finally(() => {
       if (watch.controller === controller) watch.controller = undefined;
     });
@@ -158,7 +165,7 @@ export class Monitor {
   private async track(watch: LiveWatch, agent: Agent, signal: AbortSignal, prompt?: string): Promise<void> {
     if (prompt !== undefined) {
       try {
-        agent = await this.herdr.prompt(agent.pane_id, prompt, signal);
+        agent = await this.herdr.prompt(agent, prompt, signal);
       } catch (error) {
         signal.throwIfAborted();
         this.publish(watch, { kind: 'warning', text: `Prompt wait failed: ${compactText(String(error))}. Not resent.` });
@@ -172,7 +179,7 @@ export class Monitor {
       await this.observe(watch, agent, signal);
       signal.throwIfAborted();
       try {
-        agent = await this.herdr.wait(agent.pane_id, nextStates(agent.agent_status), signal);
+        agent = await this.herdr.wait(agent, nextStates(agent.agent_status), signal);
       } catch (error) {
         signal.throwIfAborted();
         const live = await this.resolve(watch, signal);
@@ -183,8 +190,8 @@ export class Monitor {
   }
 
   private async resolve(watch: LiveWatch, signal: AbortSignal): Promise<Agent> {
-    const agent = this.find(await this.herdr.list(signal), watch.record.session);
-    if (!agent) throw new Error('Worker session is no longer present in Herdr.');
+    const agent = this.find(await this.herdr.list(signal, [watch.record.session]), watch.record.session);
+    if (!agent) throw new Error('Worker session changed or is no longer present in Herdr.');
     return agent;
   }
 
@@ -202,7 +209,12 @@ export class Monitor {
   }
 
   private async observe(watch: LiveWatch, agent: Agent, signal: AbortSignal): Promise<void> {
-    if (agent.agent_status === 'blocked') {
+    if (agent.agent_status === 'error') {
+      const completed = agent.completion_seq ?? agent.state_change_seq;
+      if (completed === watch.record.completed) return;
+      watch.record.completed = completed;
+      this.publish(watch, { kind: 'error', text: `Worker reported an error. Inspect ${agent.pane_id}.` });
+    } else if (agent.agent_status === 'blocked') {
       const blocked = agent.state_change_seq ?? 0;
       if (blocked === watch.record.blocked) return;
       watch.record.blocked = blocked;
@@ -221,7 +233,7 @@ export class Monitor {
       watch.record.replyId = reply?.id;
       const notice = replyNotice(reply?.text);
       if (notice) this.publish(watch, notice);
-      else if ((watch.record.reportUnmarked || agent.agent !== 'pi') && agent.completion_seq !== undefined) {
+      else if ((watch.record.reportUnmarked || agent.agent !== 'pi' || (agent.piSession && !agent.piSession.file)) && agent.completion_seq !== undefined) {
         this.publish(watch, { kind: 'settled', text: `Turn settled. Open ${agent.pane_id} for the reply.` });
       } else this.sink.save({ ...watch.record });
     }
