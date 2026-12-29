@@ -20,7 +20,13 @@ Use the terminal and layout commands in `use-herdr`'s Desktop reference.
 
 ## Launch
 
-Match a local space by `.folder` in `herdr-app ls`, not the selected tab. If several match, prefer the caller's space, otherwise ask. Use `tab.new` there. If none matches, create a named `space.new` for the repository and use its first tab. Use the `use-herdr` examples with `--focus false`, an explicit worker name and `--argv` as a JSON array of the interactive command and arguments.
+Choose the space in this order. Never infer it from focus or the space name.
+
+1. Find the caller's space by `$HC_TERMINAL_ID` in `herdr-app ls`. If the caller's `.foreground.cwd` from `hc get "$HC_TERMINAL_ID" --json` matches the requested repository, use that space. This takes priority even if its `.folder` differs or another space matches. A space's `.folder` is its starting directory, not the terminal's current directory.
+2. Otherwise match local spaces by `.folder`. If several match, prefer the caller's space if among them, otherwise ask.
+3. Only if neither rule finds a space, create a named `space.new` for the repository and use its first tab.
+
+For an existing space use `tab.new --space "$space" --folder "$repo"` with the chosen space ID. Follow the `use-herdr` examples with `--focus false`, an explicit worker name and `--argv` as a JSON array of the interactive command and arguments.
 
 Track the returned address immediately. Verify the agent kind and current folder. Relay any startup dialog.
 
