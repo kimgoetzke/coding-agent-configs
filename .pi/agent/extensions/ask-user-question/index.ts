@@ -82,8 +82,9 @@ export default function askUserQuestionExtension(pi: ExtensionAPI): void {
         return unavailable(questions);
       }
 
-      const result = await ctx.ui.custom<DialogResult>((tui, theme, _keybindings, done) =>
-        new QuestionDialog(tui, theme, questions, done),
+      const result = await ctx.ui.custom<DialogResult>(
+        (tui, theme, _keybindings, done) => new QuestionDialog(tui, theme, questions, done),
+        { blocked: { kind: "question", message: "Waiting for your answer" } },
       );
 
       if (!result || result.kind === "chat") {
