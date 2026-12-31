@@ -1,0 +1,12 @@
+PR Panel
+
+Its icons, the function `shown` in main.js, and ideas for its layout and GitHub queries come
+from Branch PR and the other mods in
+https://github.com/munza/herdr-mods, commit
+35425e69d48523e8d90cfb7611524b0af8827e24, copyright 2026 Tawsif Aqib, Apache License 2.0.
+The icons not marked "lucide" are adapted there from
+Herdr Desktop (https://github.com/herdrdev/herdr-app), Apache License 2.0.
+
+Icons marked "lucide" in icons/ are from Lucide (https://lucide.dev), under the licences in
+LICENSE-Lucide.txt: ISC, copyright (c) 2026 Lucide Icons and Contributors, and for those
+derived from Feather, MIT, copyright (c) 2013-present Cole Bemis.

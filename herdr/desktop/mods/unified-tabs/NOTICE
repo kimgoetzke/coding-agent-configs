@@ -1,0 +1,7 @@
+Unified Tabs
+
+A modified copy of the sheet-tabs mod 0.1.21 that ships with
+Herdr Desktop (https://github.com/herdrdev/herdr-app), Apache License 2.0.
+
+Changes: renamed; PRs and Branches buttons; opens the PRs panel when the sidebar asks for a
+PR. Changed: main.js and mod.json. Added: tests/. The other files are unmodified.

@@ -1,0 +1,6 @@
+{
+  "$schema": "./mod.schema.json",
+  "version": "1.5.0",
+  "place": "none",
+  "title": "Unified Sidebar"
+}

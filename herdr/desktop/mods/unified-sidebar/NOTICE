@@ -1,0 +1,27 @@
+Unified Sidebar
+
+A modified copy of Better Sidebar 3.10.0, from
+https://github.com/munza/herdr-mods, commit
+35425e69d48523e8d90cfb7611524b0af8827e24, copyright 2026 Tawsif Aqib, Apache License 2.0.
+
+From that project's own notice, the parts that concern Better Sidebar:
+
+  Herdr Mods — Better Changes, Better Files, Better Sidebar, Better Tabs, Branch PR,
+  and Branch Issue
+  Copyright 2026 Tawsif Aqib
+
+  Better Sidebar adapts code from Herdr Desktop's shipped spaces and agents mods.
+  Its bundled navigation and pull-request SVG icons are also adapted from
+  Herdr Desktop. Herdr Desktop is available at https://github.com/herdrdev/herdr-app
+  and is licensed under the Apache License, Version 2.0.
+
+Changes: renamed; the branch sits on a second row under the space name; the Connect
+action that ran "hc machine rm" and "hc machine add" is removed; agents can be sorted by
+space, then priority, and their groups are cards; a Unified tab shows a card per space with
+its branch, PR, agents and terminals; a PR opens in the PR Panel mod; rows are named as in
+the tab bar; tests moved into the mod. Changed: main.js, mod.json, views/agents.js,
+views/lists.js, views/spaces.js, views/ui.js and the tests. Added: icons/list-tree.svg.
+
+Icons marked "lucide" in icons/ are from Lucide (https://lucide.dev), under the licences in
+LICENSE-Lucide.txt: ISC, copyright (c) 2026 Lucide Icons and Contributors, and for those
+derived from Feather, MIT, copyright (c) 2013-present Cole Bemis.
