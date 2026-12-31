@@ -2,7 +2,7 @@
 
 Run `hc get "$HC_TERMINAL_ID" --json`. Require the same `.address` and `.state == "live"`. `hc` controls terminals, including hidden ones. `herdr-app` controls the window. A terminal address is **not** a pane ID.
 
-Check syntax with `hc <command> --help` or filter the command list, e.g. `herdr-app commands | jq '.[] | select(.name == "tab.new")'`. Consult `hc --skill` for unfamiliar core operations and `herdr-app --skill` for unfamiliar layout operations. Never launch bare `herdr-app` to inspect the window. Empty output is a failed read, not a missing window. On Windows `herdr-app` prints nothing, with exit 0, unless its output is piped or redirected. Always pipe it, e.g. `herdr-app ls | jq .`.
+Check syntax with `hc <command> --help` or filter the command list, e.g. `herdr-app commands | jq '.[] | select(.name == "tab.new")'`. Consult `hc --skill` for unfamiliar core operations and `herdr-app --skill` for unfamiliar layout operations. Never launch bare `herdr-app` to inspect the window. Empty output is a failed read, not a missing window. On Windows `herdr-app` prints nothing, with exit 0, unless its output is piped or redirected. Always pipe it, e.g. `herdr-app ls | jq .`. In Git Bash, prefix `hc` with `MSYS_NO_PATHCONV=1` when any argument starts with `/`, such as slash commands or the `/` key. Otherwise Git Bash rewrites them as paths. PowerShell needs no prefix.
 
 ## Visible tabs and panes
 
