@@ -116,13 +116,20 @@ export class Lists {
   // tabs without one. Spaces with only terminals come last.
   unified(given, t) {
     const view = { ...given, sort: { id: "space-priority" }, byPriority: false, spacePriority: true };
+    const cardStyle = (members) => ({
+      status: this.agents.groupStatus(members, view.urgency),
+      faint: !members.length,
+    });
     const pinned = view.model.filter((a) => a.pinned);
     const agentTabs = new Set(view.model.map((a) => a.tab));
     const shownTab = "shownTab" in view ? view.shownTab : focused()?.tab;
     const frame = this.spaces.createFrame({ sp: view.sp, ps: view.allPanes });
     const order = pinned.map((a) => a.address);
-    this.spaces.above = () =>
-      pinned.length ? [Card("card-pinned", this.agents.groupRows({ id: "pinned", label: "Pinned", members: pinned }, view, t))] : [];
+    this.spaces.above = () => {
+      if (!pinned.length) return [];
+      const rows = this.agents.groupRows({ id: "pinned", label: "Pinned", members: pinned }, view, t);
+      return [Card("card-pinned", rows, cardStyle(pinned))];
+    };
     const agentSpaces = new Set(view.model.filter((a) => !a.pinned).map((a) => a.space));
     this.spaces.last = (w) => !agentSpaces.has(w.id);
     this.spaces.card = ({ w, g }) => {
@@ -138,7 +145,8 @@ export class Lists {
           ]
         : [];
       const header = this.spaces.dragHandle(this.cardHeader(w, g, group, frame.colors[w.id], t), w);
-      const card = Card(`card-${group.id}`, [header, ...this.agents.memberRows(group, view, t), ...terminals], !group.members.length).relative();
+      const rows = [header, ...this.agents.memberRows(group, view, t), ...terminals];
+      const card = Card(`card-${group.id}`, rows, cardStyle(mine)).relative();
       const { pressed, over } = this.spaces;
       if (pressed === w.id && over !== w.id && frame.sort.id === "manual") card.opacity(0.5);
       if (pressed !== null && pressed !== w.id && over === w.id) card.child(this.spaces.dropLine(w, t));

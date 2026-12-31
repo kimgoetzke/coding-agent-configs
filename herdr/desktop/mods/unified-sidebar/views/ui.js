@@ -91,9 +91,9 @@ export function IconButton({ id, icon, label, onClick, iconSize = 15, muted = fa
 export const CARD_GUTTER = 14;
 
 // Sets one foldable group apart from the next: its heading and rows on a quiet panel.
-// `faint`: barely lighter than the sidebar, for one that matters less.
-export function Card(id, rows, faint = false) {
+export function Card(id, rows, { status, faint = false } = {}) {
   const t = theme();
+  const tint = status && t[status];
   return v_flex()
     .id(id)
     .flex_none()
@@ -101,8 +101,8 @@ export function Card(id, rows, faint = false) {
     .p(3)
     .rounded(10)
     .border_1()
-    .border_color(t.border)
-    .bg(t.foreground + (faint ? "03" : "08"))
+    .border_color(tint ? tint + "55" : t.border)
+    .bg(tint ? tint + "18" : t.foreground + (faint ? "03" : "08"))
     .children(rows);
 }
 

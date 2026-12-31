@@ -528,6 +528,11 @@ export class Agents {
     return new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...kids(a))]));
   }
 
+  groupStatus(members, urgency) {
+    const rank = members.reduce((top, a) => Math.max(top, urgency.get(a.address)), RANK.idle);
+    return SECTION_STATUS[rank];
+  }
+
   byUrgency(list, urgency) {
     const rankOf = (a) => urgency.get(a.address);
     return [...list].sort(

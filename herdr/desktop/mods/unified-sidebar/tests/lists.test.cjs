@@ -29,6 +29,7 @@ function element() {
         if (key === "id") target.id = args[0];
         if (key === "text_color") target.color = args[0];
         if (key === "bg") target.background = args[0];
+        if (key === "border_color") target.border = args[0];
         if (key === "on_click") target.handlers.click = args[0];
         if (key === "on_mouse_move") target.handlers.move = args[0];
         if (/^on_mouse_(down|up)$/.test(key) && args[0] === "left") target.handlers[key.slice(9)] = args[1];
@@ -148,6 +149,51 @@ test("Unified: a card per space, its agents by priority, then its terminals, wha
   assert.deepEqual(live.order, ["t3", "t1", "t2"], "next-agent keys follow what is drawn");
 });
 
+test("Unified: card background and border follow blocked, done, then working, even when folded", async () => {
+  const { mod, live, cx } = await harness({ tab: "unified" });
+  const [first, , second] = live.agents;
+  const colours = () => {
+    const { background, border } = find(mod.render(), "card-sp-shop");
+    return [background, border];
+  };
+  first.status = "done";
+  assert.deepEqual(colours(), ["blocked18", "blocked55"]);
+  find(mod.render(), "card-header-shop").handlers.click({}, cx);
+  second.status = "working";
+  assert.deepEqual(colours(), ["done18", "done55"]);
+  first.status = "idle";
+  assert.deepEqual(colours(), ["working18", "working55"]);
+  second.status = "idle";
+  assert.deepEqual(colours(), ["foreground08", "border"]);
+});
+
+test("Unified: a live helper can raise its card's status above a finished parent", async () => {
+  const { mod, context } = await harness({ tab: "unified" });
+  const helper = { address: "child", parent: "t2", state: "live", status: "working" };
+  context.terminals = () => [helper];
+  const background = () => find(mod.render(), "card-sp-docs").background;
+  assert.equal(background(), "done18");
+  helper.status = "blocked";
+  assert.equal(background(), "blocked18");
+  helper.state = "exited";
+  assert.equal(background(), "done18");
+});
+
+test("only Unified tints pinned cards, independently of the space they came from", async () => {
+  const { mod, live, cx } = await harness({ tab: "unified" });
+  const [first, , second] = live.agents;
+  second.pinned = true;
+  first.status = "working";
+  const root = mod.render();
+  assert.equal(find(root, "card-pinned").background, "blocked18");
+  assert.equal(find(root, "card-pinned").border, "blocked55");
+  assert.equal(find(root, "card-sp-shop").background, "working18");
+  find(root, "lists-tab-agents").handlers.click({}, cx);
+  const pinned = find(mod.render(), "card-pinned");
+  assert.equal(pinned.background, "foreground08");
+  assert.equal(pinned.border, "border");
+});
+
 test("Unified: a pinned agent has its own card on top, and a click folds a space's card", async () => {
   const { mod, live, cx } = await harness({ tab: "unified" });
   live.agents.find((a) => a.address === "t1").pinned = true;
@@ -169,7 +215,7 @@ test("Unified: spaces with only terminals come last, dimmed, and a drag can't cr
     assert.deepEqual(cards(), ["card-sp-docs", "card-sp-shop"], sort);
   }
   assert.deepEqual([nameColour("docs"), nameColour("shop")], ["foreground", "muted"]);
-  assert.deepEqual(["docs", "shop"].map((id) => find(mod.render(), `card-sp-${id}`).background), ["foreground08", "foreground03"]);
+  assert.deepEqual(["docs", "shop"].map((id) => find(mod.render(), `card-sp-${id}`).background), ["done18", "foreground03"]);
   sharedValues["spaces.sort"] = "manual";
   find(mod.render(), "card-header-docs").handlers.down({}, cx);
   find(mod.render(), "card-sp-shop").handlers.move({ pressed_button: "left" }, cx);
