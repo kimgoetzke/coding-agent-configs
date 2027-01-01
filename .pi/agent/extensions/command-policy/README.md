@@ -10,6 +10,8 @@ Global Pi extension that intercepts agent-initiated `bash` tool calls and classi
 
 ### Approval prompt
 
+The approval prompt uses at most half the terminal height so you can still see the conversation. For long commands, use **↑/↓** to scroll by line, **PgUp/PgDn** to scroll by page and **Home/End** to jump to the start or end. The approval shortcuts work at any scroll position.
+
 When a command matches a `confirm` rule, choose one response:
 
 - **Enter** or **y** — Approve once.
