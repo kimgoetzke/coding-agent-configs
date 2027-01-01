@@ -92,8 +92,15 @@ Create the remaining planning documents from the templates based on the determin
 
 - During planning, you must check the skills available to you that apply to the work in that phase (e.g. `rust-bevy-standards`, `java-conventions`, `tdd`)
 - Each phase must have a task to read the relevant skills, followed by a list of those skills
-- Any development work must follow test-driven development practices i.e. you have to use your `tdd` skill for any code you write and task descriptions featuring development work must make this clear
+- Require the `tdd` skill in development tasks. Follow its rules for grouping tests rather than prescribing a cycle per test in the plan.
 - **Do not edit any file in a phase until you have read every skill listed for that phase**
+
+#### Verification in plans and worker briefs
+
+- Read and reference the repository’s verification policy. Preserve explicit user and repository requirements, including when each check must run.
+- Name the behaviour each phase must prove and the smallest checks that prove it. Assign shared checks once to the phase that integrates the work, unless required earlier. A worker handover alone is not a reason to repeat them.
+- For any additional full suite, platform build or test matrix, state the specific risk that focused checks miss. For example, verify browser persistence in a browser; a shared file path alone does not justify testing every platform.
+- Pass on the command, result and revision or relevant changes tested. Reuse passing results while the inputs and environment still match. Repeat a check if evidence is missing, stale or suspect.
 
 ### 3. The 2-action rule
 

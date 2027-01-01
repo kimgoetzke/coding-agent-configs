@@ -27,10 +27,10 @@ Ask: "What's the public interface, and which seams should we test?"
 
 - **Implementation-coupled** — mocks internal collaborators, tests private methods, or verifies through a side channel (querying the database instead of using the interface). The tell: the test breaks when you refactor but behavior hasn't changed.
 - **Tautological** — the assertion recomputes the expected value the way the code does (`expect(add(a, b)).toBe(a + b)`, a snapshot derived by hand the same way, a constant asserted equal to itself), so it passes by construction and can never disagree with the code. Expected values must come from an independent source of truth — a known-good literal, a worked example, the spec.
-- **Horizontal slicing** — writing all tests first, then all implementation. Bulk tests verify _imagined_ behavior: you test the _shape_ of things rather than user-facing behavior, the tests go insensitive to real changes, and you commit to test structure before understanding the implementation. Work in **vertical slices** instead — one test → one implementation → repeat, each test a **tracer bullet** that responds to what the last cycle taught you.
+- **Horizontal slicing** — writing tests for the whole feature before implementing any behaviour. Finish one vertical slice before deciding what the next needs.
 
 ## Rules of the loop
 
-- **Red before green.** Write the failing test first, then only enough code to pass it. Don't anticipate future tests or add speculative features.
-- **One slice at a time.** One seam, one test, one minimal implementation per cycle.
+- **One slice at a time.** Default to one test per cycle. If repository instructions allow batching, group cases for one behaviour at one agreed seam that need the same change. For example, test several invalid quantities together; test payment failure separately.
+- **Red before green.** Run the selected tests before implementation. Confirm each new regression test fails for the expected reason. A test that already passes does not reproduce the defect. Make the smallest change that satisfies the slice, then rerun the same tests and confirm they ran and passed.
 - **Refactoring is not part of the loop.** It belongs to the review stage, not the red → green implementation cycle.
