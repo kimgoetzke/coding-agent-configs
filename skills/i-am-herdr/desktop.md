@@ -20,18 +20,30 @@ Labels decide liveness, scope and ownership because every client of the core see
 
 ## Launch
 
-Choose the space in this order. Never infer it from focus or the space name.
+Check scope and ownership before every launch, including scouts and imports. Set `SKILL_DIR` to the absolute directory containing this reference, `repo` to the absolute main checkout root and `folder` to the worker's actual directory (normally `repo`). Run the read-only resolver for the host OS:
 
-1. Find the caller's space by `$HC_TERMINAL_ID` in `herdr-app ls`. If the caller's `.foreground.cwd` from `hc get "$HC_TERMINAL_ID" --json` matches the requested repository, use that space. This takes priority even if its `.folder` differs or another space matches. A space's `.folder` is its starting directory, not the terminal's current directory.
-2. Otherwise match local spaces by `.folder`. If several match, prefer the caller's space if among them, otherwise ask.
-3. Only if neither rule finds a space, create a named `space.new` for the repository and use its first tab.
+- Linux/macOS: `sh "$SKILL_DIR/scripts/resolve-space.sh" "$repo"` (keep `herdr-json.awk` beside the script).
+- Windows, from PowerShell: `powershell.exe -NoProfile -NonInteractive -File "$SKILL_DIR\scripts\resolve-space.ps1" "$repo"`.
 
-For an existing space use `tab.new --space "$space" --folder "$repo"` with the chosen space ID. Follow the `use-herdr` examples with `--focus false`, an explicit worker name and `--argv` as a JSON array of the interactive command and arguments.
+Both use Herdr's `hc` and `herdr-app`, plus system tools. They read `.git` and linked worktree pointers without running Git.
 
-Track the returned address immediately. Verify the agent kind and current folder. Relay any startup dialog.
+The resolver matches the caller by terminal ID. **Same repository, including subdirectories and linked worktrees: always reuse the caller's space. Never create another.** For a different repository it prefers a space's first live terminal, then other live terminals. Skip only confirmed finished or exited terminals. Names, focus and `.folder` (the starting directory) do not decide placement.
+
+The resolver checks the decision twice and compares space membership before and after. It stops on an unknown caller checkout, broken worktree metadata, incomplete inventory or changed routing. Use the result immediately. If the layout changes or you pause before launching, resolve again.
+
+- `action: "tab"`: use the returned `space` ID.
+- `action: "ask", reason: "ambiguous"`: show only the candidate spaces and ask which to use. Do not create a space.
+- `action: "ask", reason: "unmatched"`: ask for an existing local space or explicit permission to create one. Only this result for a confirmed different repository permits `space.new`, and only with approval. Use its first tab.
+- Missing helper, failed lookup, empty or unexpected output: stop and report.
+
+After a user choice, rerun the resolver and recheck the live layout. If the result or chosen destination changed, don't act on stale approval.
+
+Use `tab.new --space "$space" --folder "$folder"` for an existing space or `space.new --name "$project" --folder "$folder" --tab "$name"` for an approved new one. Follow `use-herdr` for `--focus false`, the worker name and `--argv`. If launch fails or delivery is uncertain, inspect the live layout and report. Never fall back to `space.new` or repeat the launch.
+
+Track the returned address immediately. Verify its space, agent kind and current folder. Relay any startup dialog.
 
 - New workers: include `--task "$brief"` at launch unless [Pi](pi.md) says otherwise. Record their identity and check delivery as in `use-herdr`.
-- Shared repository: Desktop has no worktree command. Have a scout run `git worktree add ../<repo>-<name> -b <name> main` in the repository and report the full path. Choose the space with the repository path as above, then launch the worker with `--folder` set to the worktree path.
+- Shared repository: Desktop has no worktree command. Have a scout run `git worktree add ../<repo>-<name> -b <name> main` in the repository and report the full path. Keep `repo` set to the main checkout. Set `folder` to the reported worktree path.
 - Import: put resume arguments in `--argv` and omit `--task`. Confirm the resumed session from the worker's output or with the user. For Pi see [Pi](pi.md).
 
 For new workers not already named by their launch arguments, set the harness name after the first settled turn if supported.

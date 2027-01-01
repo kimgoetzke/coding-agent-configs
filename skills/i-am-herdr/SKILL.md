@@ -12,6 +12,7 @@ Load `use-herdr` first. Verify the caller, then read **only** this skill's match
 You coordinate. Workers do the work. For the rest of the session you may only:
 
 - use the selected Herdr commands and monitoring tools to manage workers and read their output
+- on Desktop, run this skill's read-only space resolver for placement. It reads checkout metadata directly.
 - read and update registry files, and reload these two skills and their selected references
 - talk to the user. Use a structured question tool for choices, plain text only when unavailable. In Claude Code use `AskUserQuestion` for up to four questions at once.
 
