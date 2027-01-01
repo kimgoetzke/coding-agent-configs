@@ -22,7 +22,7 @@ function element() {
       if (key in target) return target[key];
       if (key === "adopted") return false;
       if (target.adopted && typeof key === "string" && key !== "id") throw Error(`${key}: element was already added to a parent`);
-      if (key === "child") return (c) => (adopt(c), proxy);
+      if (key === "child" || key === "content") return (c) => (adopt(c), proxy);
       if (key === "children") return (c) => (c.forEach(adopt), proxy);
       if (key === "when") return (c, build) => (c && build(proxy), proxy);
       return (...args) => {
@@ -31,6 +31,7 @@ function element() {
         if (key === "bg") target.background = args[0];
         if (key === "border_color") target.border = args[0];
         if (key === "on_click") target.handlers.click = args[0];
+        if (key === "on_mouse_down" && args[0] === "right") target.handlers.right = args[1];
         if (key === "on_mouse_move") target.handlers.move = args[0];
         if (/^on_mouse_(down|up)$/.test(key) && args[0] === "left") target.handlers[key.slice(9)] = args[1];
         return proxy;
@@ -63,12 +64,13 @@ async function harness({ settings = {}, tab = null, panes = [], sharedValues = {
   });
   const agents = [agent("t1", "shop", "a", "idle"), agent("t2", "docs", "c", "done"), agent("t3", "shop", "b", "blocked")];
   live.agents = agents;
-  const cx = { notify() {}, stop_propagation() {}, timer: { every() {} }, focus_handle: () => ({}), spawn: (fn) => pending.push(fn(cx)) };
+  const cx = { notify() {}, stop_propagation() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }), spawn: (fn) => pending.push(fn(cx)) };
   const context = {
     Date, JSON, Map, Set, Math, console,
     View: class {},
     div: element, svg: (p) => element().child(`svg:${p}`), image: (p) => element().child(`image:${p}`), v_flex: element, h_flex: element,
     Popover: { new: (id) => element().id(id) },
+    Popup: { new: (id, row) => element().id(id).child(row) },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     spaces: () => spaces,
     agents: () => agents,
@@ -95,7 +97,7 @@ async function harness({ settings = {}, tab = null, panes = [], sharedValues = {
   };
   vm.createContext(context);
   // Each file in its own scope, as a module is; its exports become globals for the next.
-  for (const file of ["settings.js", "defaults.js", "git/pr-status.js", "git/checkouts.js", "views/find-node.js", "views/ui.js", "views/spaces.js", "views/agents.js", "views/lists.js"]) {
+  for (const file of ["settings.js", "defaults.js", "git/pr-status.js", "git/checkouts.js", "views/find-node.js", "views/ui.js", "views/spaces.js", "views/move.js", "views/agents.js", "views/lists.js"]) {
     const source = fs.readFileSync(path.join(runtime, file), "utf8").replace(/^import\s+[\s\S]*?;\n/gm, "");
     const names = [...source.matchAll(/^export (?:async )?(?:class|function|const) (\w+)/gm)].map((m) => m[1]);
     vm.runInContext(`Object.assign(globalThis, (() => { ${source.replaceAll("export ", "")}\nreturn { ${names.join(", ")} }; })());`, context);
@@ -336,6 +338,109 @@ test("a split mod tab shows the head any of its panes published", async () => {
   const row = text(find(mod.render(), "tab-d"));
   assert.match(row, /image:mods\/better-icons\/icons\/javascript\.svg/);
   assert.doesNotMatch(row, /pull-request/);
+});
+
+test("right-clicking an agent offers only other spaces on its machine", async () => {
+  const { mod, spaces, cx, ran } = await harness({ tab: "unified" });
+  spaces.push({ id: "remote/work", machine: "remote", name: "Other machine", tabs: [] });
+  find(mod.render(), "ag-t1").handlers.right({}, cx);
+  const menu = find(mod.render(), "move-t1");
+  assert.match(text(menu), /Move to space/);
+  assert.ok(find(menu, "move-to-docs"));
+  assert.equal(find(menu, "move-to-shop"), undefined);
+  assert.equal(find(menu, "move-to-remote/work"), undefined);
+  assert.deepEqual(ran, []);
+});
+
+async function moveFixture() {
+  const pane = { pane: "p-t1", terminal: "t1", tab: "a" };
+  const panes = [pane];
+  const { mod, context, cx, spaces, ran } = await harness({ tab: "unified", panes });
+  const [from, to] = spaces;
+  const tab = from.tabs[0];
+  tab.panes = 1;
+  const terminal = { address: "t1", state: "live", created_ms: 123, labels: { "herdr.space": from.id, "herdr.tab": tab.id } };
+  const notices = [];
+  context.notify = (notice) => notices.push(notice);
+  context.terminals = () => [terminal];
+  context.run = (name, args) => {
+    ran.push([name, JSON.parse(JSON.stringify(args))]);
+    if (name === "terminal.park") {
+      from.tabs.shift();
+      panes.pop();
+      terminal.labels = {};
+    }
+  };
+  context.hc = async (args) => {
+    if (args[0] === "label") {
+      const [, address, space, id] = args;
+      ran.push(["label", address, space, id]);
+      const dest = spaces.find((s) => space === "herdr.space=" + s.id);
+      terminal.labels = { "herdr.space": dest.id, "herdr.tab": tab.id };
+      dest.tabs.push({ ...tab, name: "2", named: false });
+      panes.push({ ...pane, pane: "new-pane" });
+    }
+    return { code: 0, stdout: JSON.stringify(terminal) };
+  };
+  let task;
+  cx.spawn = (fn) => { task = fn({ ...cx, sleep: async () => {} }); };
+  find(mod.render(), "ag-t1").handlers.right({}, cx);
+  const option = find(mod.render(), "move-to-docs");
+  const move = async () => {
+    option.handlers.click({}, cx);
+    await task;
+  };
+  return { move, from, to, tab, panes, notices, ran, context };
+}
+
+test("Move to space parks the clicked terminal, then restores its tab ID and name", async () => {
+  const { move, ran, notices } = await moveFixture();
+  await move();
+  assert.deepEqual(ran, [
+    ["terminal.park", { terminal: "t1" }],
+    ["label", "t1", "herdr.space=docs", "herdr.tab=a"],
+    ["tab.rename", { id: "a", name: "1" }],
+  ]);
+  assert.equal(notices.some((n) => n.level === "error"), false);
+});
+
+test("the menu rechecks the selected space, tab and pane before parking anything", async () => {
+  for (const change of [
+    ({ from }) => { from.tabs.length = 1; },
+    ({ tab }) => { tab.panes = 2; },
+    ({ panes }) => { panes[0].pane = "another"; },
+    ({ to }) => { to.machine = "remote"; },
+  ]) {
+    const f = await moveFixture();
+    change(f);
+    await f.move();
+    assert.deepEqual(f.ran, []);
+    assert.equal(f.notices[0].level, "error");
+  }
+});
+
+test("a failed attachment restores a still-parked terminal to its original space", async () => {
+  const { context, move, ran, notices } = await moveFixture();
+  const hc = context.hc;
+  context.hc = async (args) => args.includes("herdr.space=docs") ? { code: 1 } : hc(args);
+  await move();
+  assert.deepEqual(ran.slice(1), [
+    ["label", "t1", "herdr.space=shop", "herdr.tab=a"],
+    ["tab.rename", { id: "a", name: "1" }],
+  ]);
+  assert.match(notices[0].body, /restored/i);
+});
+
+test("a lost reply does not pull an adopted terminal out of the destination", async () => {
+  const { context, move, ran } = await moveFixture();
+  const hc = context.hc;
+  context.hc = async (args) => {
+    const result = await hc(args);
+    if (args[0] === "label") throw new Error("Lost reply");
+    return result;
+  };
+  await move();
+  assert.deepEqual(ran.filter(([name]) => name === "label"), [["label", "t1", "herdr.space=docs", "herdr.tab=a"]]);
 });
 
 test("an Agents row reads its tab's title, then its space", async () => {

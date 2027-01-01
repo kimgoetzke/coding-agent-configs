@@ -3,7 +3,7 @@
 // name prefix. Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
 import { div, image, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Popup } from "gpui-base";
 import {
   agents,
   terminals,
@@ -19,6 +19,7 @@ import {
   layout,
 } from "herdr";
 import { findNode } from "./find-node.js";
+import { moveAgent } from "./move.js";
 import { loadSettings } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
 import { TEXT, CARD_GUTTER, Avatar, Card, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
@@ -171,6 +172,7 @@ export class Agents {
   init(_props, cx) {
     this.sortOpen = false;
     this.sortFocus = cx.focus_handle();
+    this.moveFocus = cx.focus_handle();
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try {
@@ -664,7 +666,8 @@ export class Agents {
   agentWithSubs(a, i, view, t) {
     if (view.collapsed) return [this.railRow(a, i, t)];
     const subs = this.tree(view.all, a.address, [], view.childrenByParent);
-    const row = this.agentRow(a, subs, view, t);
+    let row = this.agentRow(a, subs, view, t);
+    if (this.movePane === a.pane) row = this.moveMenu(a, row, view, t);
     if (this.folded.has(a.address)) return [row];
     return [row, ...subs.map((s) => this.subRow(t, s, view.shown, view.byPriority || view.spacePriority))];
   }
@@ -698,6 +701,40 @@ export class Agents {
       );
   }
 
+  moveMenu(a, row, view, t) {
+    const source = view.sp.find((s) => s.id === a.space);
+    const choices = view.sp.filter((s) => s.id !== a.space && s.machine === source?.machine);
+    const dismiss = (cx) => {
+      this.movePane = null;
+      cx.notify();
+    };
+    const body = v_flex()
+      .id(`move-${a.address}`)
+      .w(236).max_h(320).p(5).rounded(8).border_1().border_color(t.border)
+      .bg(t.popover).text_color(t.foreground).overflow_y_scrollbar()
+      .track_focus(this.moveFocus)
+      .on_mouse_down_out((_e, cx) => dismiss(cx))
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        cx.stop_propagation();
+        dismiss(cx);
+      })
+      .child(MenuLabel("Move to space…"))
+      .when(!choices.length, (el) => el.child(MenuLabel("No other space on this machine")))
+      .children(choices.map((space) => MenuOption({
+        id: `move-to-${space.id}`,
+        icon: "layers",
+        label: choices.some((s) => s.id !== space.id && s.name === space.name) ? `${space.name} (${space.index})` : space.name,
+        onClick: (cx) => {
+          cx.stop_propagation();
+          if (this.movePane !== a.pane) return;
+          dismiss(cx);
+          moveAgent(a, space, cx);
+        },
+      })));
+    return Popup.new(`destinations-${a.address}`, row).anchor("bottom_left").content(body);
+  }
+
   agentRow(a, subs, view, t) {
     const pic = icon(a.program, 16, t.foreground);
     const hovered = this.hovered === a.address;
@@ -718,6 +755,12 @@ export class Agents {
       .on_hover((on, cx) => {
         if (on) this.hovered = a.address;
         else if (hovered) this.hovered = null;
+        cx.notify();
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.movePane = a.pane;
+        this.moveFocus.focus();
         cx.notify();
       })
       .on_click(() => run("pane.focus", { pane: a.pane }))
