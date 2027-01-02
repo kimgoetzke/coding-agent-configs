@@ -1,7 +1,8 @@
 // Modified from Herdr's sheet-tabs mod 0.1.21 (see NOTICE).
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, checking, keys, nextCommand, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { dockTarget, dockSource, changeDock } from "./dock.js";
+import { notify, spaces, panes, focused, exec, checking, keys, nextCommand, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -74,6 +75,10 @@ function viewHint(bindings, action, label) {
   return `${label} (${chord})`;
 }
 
+function splitIcon(edge, t) {
+  return svg("mods/pane/split-" + edge + ".svg").size(14).flex_none().text_color(t.accent);
+}
+
 function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
@@ -91,6 +96,14 @@ export default class Tabs extends View {
   hiddenPanels = new Map();
 
   init(_props, cx) {
+    if (props()?.preview) {
+      this.preview = props().preview;
+      return;
+    }
+    if (props()?.dock) {
+      this.dock = props().dock;
+      return;
+    }
     // Opened as the popup listing tabs scrolled out of view.
     if (props()?.hidden) {
       this.menu = { ids: props().hidden, at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
@@ -153,10 +166,66 @@ export default class Tabs extends View {
     cx.notify();
   }
 
+  closeLayer() {
+    if (this.layer) closeOverlay(this.layer);
+    this.layer = null;
+  }
+
+  close() {
+    this.closeLayer();
+  }
+
+  // A mod can only draw outside its own block through an overlay. The tab
+  // row still observes the drag, including the release over a terminal.
+  dragLayer(t) {
+    const box = this.preview.box;
+    return div().id("drag-layer").relative().size_full().cursor_grabbing()
+      .when(box, el => el.child(div().id("dock-preview").absolute().cursor_grabbing()
+        .left(box.left).top(box.top).w(box.width).h(box.height)
+        .rounded(9).border(2).border_color(t.accent + "b0").bg(t.accent + "26")));
+  }
+
   cancelDrag(cx) {
     if (!this.drag) return;
+    this.closeLayer();
     this.drag = null;
     cx.notify();
+  }
+
+  dropEdge(drag, e) {
+    if (!drag?.moving || drag.group !== "tabs" || !e.bounds || !(e.local_position?.y > e.bounds.height)
+        || this.pair || drag.owner !== this.selected || this.writingDock) return null;
+    const root = layout(), panel = findNode(root, "panel"), margin = findNode(root, "sheet-left-margin");
+    const target = dockTarget(e, globalThis.window.viewport_size().height, settings().zoom,
+      panel && !panel.hidden ? panel.size?.px ?? 368 : 0, margin && !margin.hidden ? margin.size?.px ?? 8 : 0);
+    if (!target) return null;
+    const spec = dockSource(drag.space, drag.owner, drag.id);
+    return spec ? { spec, ...target } : null;
+  }
+
+  updateDock(spec, edge, cx) {
+    if (checking() || this.writingDock) return;
+    this.writingDock = true;
+    cx.spawn(async cx => {
+      try { await changeDock(spec, edge); }
+      catch (error) { notify({ title: "Could not change split", body: String(error), level: "error" }); }
+      finally { this.writingDock = false; cx.notify(); }
+    });
+  }
+
+  splitHeader(t) {
+    const spec = this.dock;
+    const source = spaces().find(s => s.id === spec.space)?.tabs.find(tab => tab.id === spec.tab);
+    const lead = panes().find(p => p.tab === spec.tab && p.terminal === spec.terminal);
+    const active = focused()?.pane === null && focused()?.terminal === spec.terminal;
+    return h_flex().id("split-header").size_full().items_center().px(14).gap(8).bg(lead?.program_background ?? t.background)
+      .text_color(active ? t.foreground : t.muted).text_size(12.5)
+      .child(svg("mods/workspace-chrome/terminal.svg").size(14))
+      .child(div().flex_1().min_w(0).truncate().child(source ? label(source, lead) : "Split unavailable")
+        .on_click(() => { if (lead) run("pane.focus", { terminal: spec.terminal }); }))
+      .child(div().id("undock").size(22).rounded(5).flex().items_center().justify_center()
+        .hover(s => s.bg(t.hover)).tooltip("Remove split and keep both tabs").accessibility_label("Remove split")
+        .on_click((_e, cx) => this.updateDock(spec, null, cx)).child(svg("mods/pane/close.svg").size(13)));
   }
 
   follow(e, cx) {
@@ -167,6 +236,15 @@ export default class Tabs extends View {
       d.moving = true;
       cx.notify();
     }
+    if (!d.moving) return;
+    const drop = this.dropEdge(d, e);
+    const below = e.bounds && e.local_position?.y > e.bounds.height;
+    if (this.layer && (!below || d.drop?.edge !== drop?.edge)) this.closeLayer();
+    if (below && !this.layer) {
+      this.layer = openOverlay({ mod: "unified-tabs", kind: "window", frame: "none", width: 1, height: 1,
+        props: { preview: { box: drop?.box ?? null } } });
+    }
+    d.drop = drop;
   }
 
   // Full-height slots include the padding between controls. The pointer's
@@ -184,7 +262,7 @@ export default class Tabs extends View {
       return index === from ? null : { index, after };
     };
     return slot.cursor_grab()
-      .when(dragging, el => el.cursor_grabbing())
+      .when(d?.moving, el => el.cursor_grabbing())
       .when(dragging && d.id === id, el => el.opacity(0.48))
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
@@ -193,7 +271,8 @@ export default class Tabs extends View {
           run("tab.rename", { id });
           return;
         }
-        this.drag = { group, id, x: e.position.x, y: e.position.y, space: this.spaceId };
+        this.closeLayer();
+        this.drag = { group, id, x: e.position.x, y: e.position.y, space: this.spaceId, owner: this.selected };
       })
       .on_mouse_move((e, cx) => {
         const drag = this.drag;
@@ -429,6 +508,7 @@ export default class Tabs extends View {
           .on_click(() => pick(tab))
           .child(div().size(14).flex_none().when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14))))
           .child(div().flex_1().min_w(0).truncate().child(label(tab, lead)))
+          .when(props().split?.tab === tab.id, el => el.child(splitIcon(props().split.edge, t)))
           .when(tab.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
           .when(tab.status === "blocked" || tab.status === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])));
       }));
@@ -436,17 +516,30 @@ export default class Tabs extends View {
 
   render(cx) {
     const t = theme();
+    if (this.preview) return this.dragLayer(t);
     if (this.menu) return this.renderMenu(t);
+    if (this.dock) return this.splitHeader(t);
     const allSpaces = spaces();
     const space = allSpaces.find(p => p.active);
     const shown = space?.tabs ?? [];
     this.spaceId = space?.id;
-    if (this.drag && this.drag.space !== this.spaceId) this.drag = null;
+    if (this.drag && (this.drag.space !== this.spaceId || window()?.active === false)) this.cancelDrag(cx);
     const tabIds = shown.map(tab => tab.id);
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     const allPanes = panes();
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
+    const pair = this.pair = findNode(root, "ut-header")?.content?.props?.dock;
+    let split;
+    if (pair && !checking()) {
+      // Never show the same terminal twice, or leak it into another space.
+      const side = findNode(root, "ut-side");
+      const visible = dockSource(pair.space, pair.owner, pair.tab)?.terminal === pair.terminal;
+      if (visible && side && !side.hidden) {
+        split = { tab: pair.tab, edge: findNode(root, "ut-pair")?.type === "column" ? "down" : "right" };
+      }
+      if (side && visible === Boolean(side.hidden)) run(visible ? "layout.show" : "layout.hide", { id: "ut-side" });
+    }
     rememberWidth(root, sidebar);
     this.syncSidebar(sidebar);
     // With the sidebar gone the sheet would touch the window's edge: give it the same margin as on the right.
@@ -473,7 +566,7 @@ export default class Tabs extends View {
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
-    const available = rowWidth - left - right - restore - captionWidth - 28;
+    const available = rowWidth - left - right - restore - captionWidth - 28 - (pair ? 28 : 0);
     const viewTools = available >= 90 + VIEW_TOOLS_WIDTH;
     const tabRoom = available - (viewTools ? VIEW_TOOLS_WIDTH : 0);
     // Keep room for the active tab before giving any of it to the panels.
@@ -521,6 +614,7 @@ export default class Tabs extends View {
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
+        .when(split?.tab === c.id, el => el.child(splitIcon(split.edge, t)))
         .when(c.zoomed || this.hiddenPanels.has(c.id), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
@@ -560,7 +654,8 @@ export default class Tabs extends View {
         .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
         .accessibility_label(`${hidden.length} more tabs`).tooltip(`${hidden.length} more`)
         .on_mouse_down("left", stop).on_click(() => openOverlay({ mod: "unified-tabs", kind: "popup", width: 220,
-          height: Math.min(310, hidden.length * 31 + 10), props: { hidden } }))
+          height: Math.min(310, hidden.length * 31 + 10), props: { hidden, split: split ?? null } }))
+        .when(split && hidden.includes(split.tab), el => el.child(splitIcon(split.edge, t)))
         .child(side === "left" ? `‹ ${hidden.length}` : `${hidden.length} ›`));
     const rect = PathBuilder.fill().move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
     const fade = side => div().absolute().top(0).h_full().w(36).when(side === "left", el => el.left(0)).when(side === "right", el => el.right(0))
@@ -595,13 +690,20 @@ export default class Tabs extends View {
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
+      .when(this.drag?.moving, el => el.cursor_grabbing())
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
         this.rowWidth = width;
         cx.notify();
       })
       .on_window_mouse_move((e, cx) => this.follow(e, cx))
-      .on_window_mouse_up("left", (_e, cx) => {
+      .on_window_mouse_up("left", (e, cx) => {
+        const drop = this.drag?.drop && this.dropEdge(this.drag, e);
+        if (drop && drop.edge === this.drag.drop.edge && drop.spec.terminal === this.drag.drop.spec.terminal) {
+          this.cancelDrag(cx);
+          this.updateDock(drop.spec, drop.edge, cx);
+          return;
+        }
         // Window observers run before the hovered slot's mouse-up handler.
         const drag = this.drag;
         if (drag) cx.timer.after(0, cx => { if (this.drag === drag) this.cancelDrag(cx); });
@@ -622,6 +724,9 @@ export default class Tabs extends View {
       .when(hiddenRight.length > 0, el => el.child(more("right", hiddenRight)))
       .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+      .when(pair, el => el.child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
+        .child(button("remove-split", svg("mods/pane/unzoom.svg").size(15), "Remove split and keep both tabs",
+          (_e, cx) => this.updateDock(pair, null, cx)))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .when(viewTools, el => el

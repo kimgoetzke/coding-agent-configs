@@ -30,13 +30,15 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     return proxy;
   }
   const space = { id: "s", active: true, tabs: ["a", "b", "c"].map(id => ({ id, name: id, active: id === "a" })) };
+  const overlays = new Map();
   let deliver;
   const env = vm.createContext({
     keys: () => git.bindings ?? [],
     nextCommand: () => new Promise(resolve => { deliver = resolve; }),
-    View: class {}, props: () => ({}), spaces: () => [space], panes: () => git.panes ?? [],
+    openOverlay(spec) { overlays.set("layer", spec); return "layer"; }, closeOverlay(id) { overlays.delete(id); },
+    View: class {}, props: () => git.props ?? {}, spaces: () => [space], panes: () => git.panes ?? [],
     focused: () => git.focus, exec: git.exec,
-    theme: () => ({ accent: "blue", ansi3: "#e0bb65", ansi5: "#c77dbb", chrome: "#111213", selected: "selected" }), settings: () => ({ zoom: 1 }), window: () => ({ active: git.active }),
+    theme: () => ({ accent: "blue", ansi3: "#e0bb65", ansi5: "#c77dbb", chrome: "#111213", background: "#191a1c", selected: "selected" }), settings: () => ({ zoom: 1 }), window: () => ({ active: git.active }),
     layout: () => ({}), findNode: (_, id) => git.layout?.[id], SIDEBAR: {}, rememberWidth() {}, sidebarMode() {},
     div: element, h_flex: element, svg: element, PathBuilder: { fill: element },
     ScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({ x: 0 }), viewport_size: () => ({ width: 0 }) }) },
@@ -44,6 +46,7 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
     run: (command, args) => ran.push([command, { ...args }]),
   });
+  if (git.dock) Object.assign(env, git.dock);
   vm.runInContext(source, env);
   const jobs = [], later = [];
   const cx = {
@@ -64,10 +67,11 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
   }
   function draw() { nodes.clear(); view.render(cx); }
   draw();
-  function pointer(key, x, down, clicks = 1) {
+  function pointer(key, x, down, clicks = 1, rowPoint) {
     const e = { position: { x, y: 12 }, local_position: { x: x % 100, y: 12 },
       bounds: { width: 100, height: 35 }, pressed_button: "left", click_count: clicks };
     const row = nodes.get("sheet-tab-row").events;
+    if (rowPoint) Object.assign(e, { local_position: rowPoint, bounds: { y: 0, width: 1200, height: 46 } });
     const node = nodes.get(key)?.events;
     if (down === "press") node["on_mouse_down:left"](e, cx);
     if (down === "move") {
@@ -88,7 +92,7 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     draw();
   }
   const click = id => nodes.get(id).events.on_click?.({}, cx);
-  return { nodes, ran, pointer, panels, space, draw, tick, click, command };
+  return { nodes, ran, pointer, panels, space, draw, tick, click, command, overlays };
 }
 
 function maximised(nodes, id) {
@@ -273,6 +277,95 @@ test("custom shortcuts match the buttons, and closing side views never falls bac
   state.panes = state.panes.filter(p => p.terminal);
   await press("ctrl-shift-x");
   assert.deepEqual(ran, []);
+});
+
+test("dragging another tab to the workspace edge previews then docks without moving a session", async () => {
+  const state = sideViews(), writes = [];
+  state.layout.panel.hidden = true;
+  state.dock = {
+    dockSource: (id, owner, tab) => tab === owner || !space.tabs[0].active ? null : { space: id, owner, tab, terminal: "t3" },
+    dockTarget: e => e.local_position.y > 46 && e.local_position.x > 1100
+      ? { edge: "right", box: { left: 596, top: 46, width: 596, height: 746 } } : null,
+    changeDock: async (spec, direction) => writes.push([spec.tab, direction]),
+    window: Object.assign(() => ({}), { viewport_size: () => ({ height: 800 }) }),
+  };
+  const { pointer, ran, nodes, tick, click, space, draw, overlays } = bar(undefined, undefined, state);
+  const edge = { x: 1160, y: 330 };
+  pointer("tab-slot-b", 150, "press");
+  pointer(null, 1160, "move", 1, edge);
+  assert.ok(!nodes.has("dock-preview"));
+  assert.ok(nodes.has("panel-branches"));
+  const overlay = overlays.get("layer");
+  assert.equal(overlay.frame, "none");
+  const preview = bar(undefined, undefined, { props: overlay.props }).nodes;
+  assert.ok("cursor_grabbing" in preview.get("drag-layer").styles);
+  assert.equal(preview.get("dock-preview").styles.left, 596);
+  assert.equal(preview.get("dock-preview").styles.h, 746);
+  pointer(null, 500, "move", 1, { x: 500, y: 300 });
+  assert.ok(overlays.has("layer"));
+  assert.ok(!overlays.get("layer").props.preview.box);
+  assert.deepEqual(writes, []);
+  pointer("tab-slot-b", 150, "move");
+  assert.equal(overlays.size, 0);
+  pointer(null, 500, "move", 1, { x: 500, y: 300 });
+  pointer(null, 500, "release", 1, { x: 500, y: 300 });
+  await tick();
+  assert.equal(overlays.size, 0);
+  assert.deepEqual(writes, []);
+  pointer("tab-slot-b", 150, "press");
+  pointer(null, 1160, "move", 1, edge);
+  pointer(null, 1160, "release", 1, edge);
+  await tick();
+  assert.deepEqual(writes, [["b", "right"]]);
+  assert.equal(overlays.size, 0);
+  assert.ok(!nodes.has("dock-preview"));
+  state.layout["ut-header"] = { content: { props: { dock: { tab: "b", owner: "a", space: "s", terminal: "t3" } } } };
+  await tick();
+  state.layout["ut-pair"] = { type: "row" };
+  state.layout["ut-side"] = { hidden: false };
+  draw();
+  const marked = id => nodes.get("tab-" + id).childNodes.some(child => child.icon === "mods/pane/split-right.svg");
+  assert.ok(marked("b"));
+  assert.ok(!marked("a"));
+  state.layout["ut-pair"].type = "column";
+  draw();
+  assert.ok(nodes.get("tab-b").childNodes.some(c => c.icon === "mods/pane/split-down.svg"));
+  space.tabs[0].active = false;
+  space.tabs[1].active = true;
+  draw();
+  assert.deepEqual(ran.splice(0), [["layout.hide", { id: "ut-side" }]]);
+  assert.ok(!marked("b"));
+  state.layout["ut-side"].hidden = true;
+  space.tabs[0].active = true;
+  space.tabs[1].active = false;
+  draw();
+  assert.deepEqual(ran.splice(0), [["layout.show", { id: "ut-side" }]]);
+  state.layout["ut-side"].hidden = false;
+  click("remove-split");
+  await tick();
+  assert.deepEqual(writes, [["b", "right"], ["b", null]]);
+  assert.deepEqual(ran, []);
+});
+
+test("losing focus while dragging cannot strand the cursor layer", () => {
+  const state = { active: true };
+  const { pointer, draw, overlays } = bar(undefined, undefined, state);
+  pointer("panel-slot-files", 30, "press");
+  pointer(null, 200, "move", 1, { x: 200, y: 120 });
+  assert.equal(overlays.size, 1);
+  state.active = false;
+  draw();
+  assert.equal(overlays.size, 0);
+});
+
+test("split headers use the terminal background, not the top-bar chrome", () => {
+  const state = sideViews();
+  state.props = { dock: { space: "s", tab: "a", terminal: "t2" } };
+  const { nodes, draw } = bar(undefined, undefined, state);
+  assert.equal(nodes.get("split-header").styles.bg, "#191a1c");
+  state.panes[1].program_background = "#191820";
+  draw();
+  assert.equal(nodes.get("split-header").styles.bg, "#191820");
 });
 
 test("dragging across tabs previews the insertion edge and moves only on release", () => {
