@@ -693,3 +693,21 @@ test("late Git results, failures and background tabs cannot light up Changes", a
   assert.ok(calls[0].args.includes("--no-optional-locks"));
   assert.ok(calls[0].args.includes("--untracked-files=normal"));
 });
+
+test("PR files maximise only for explicit reviews; a second thread in the same file never closes it", () => {
+  const state = sideViews(), shared = state.shared = {};
+  state.layout["panel-body"].active = "prs";
+  const { ran, draw } = bar(undefined, undefined, state);
+  const ask = { tab: "a", root: "/repo", path: "a", source: {kind:"compare",from:"abc",to:"def"}, at: Date.now() };
+  shared["git-diff.shown"] = { a: { root:"/repo", path:"a", source:"abc..def", group:"files" } };
+  shared["git-diff.open"] = ask;
+  draw();
+  assert.deepEqual(ran, []);
+  shared["git-diff.open"] = { ...ask, at: ++ask.at, review:{line:1,side:"right"} };
+  draw();
+  assert.deepEqual(ran.splice(0), [["pane.zoom",{pane:"diff"}],["git-diff.split",{}]]);
+  state.panes[2].zoomed = true;
+  shared["git-diff.open"] = { ...ask, at: ++ask.at, review:{line:99,side:"left"} };
+  draw();
+  assert.deepEqual(ran, [["git-diff.split",{}]]);
+});

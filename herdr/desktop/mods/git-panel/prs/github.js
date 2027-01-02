@@ -1,6 +1,6 @@
 // Everything asked of GitHub, through the `gh` CLI and its login, and what the answers mean.
 // `gh` always runs on this computer, also for spaces on other machines. No view state here.
-import { exec } from "herdr";
+import { invalidateGh, localGh } from "../github-local.js";
 
 export const STATES = {
   open: ["OPEN"],
@@ -16,7 +16,7 @@ const OLDER = "totalCount pageInfo{hasPreviousPage startCursor}";
 const TALK = {
   comments: `${OLDER} nodes{id body url createdAt author{login}}`,
   reviews: `${OLDER} nodes{id body url state submittedAt author{login}}`,
-  reviewThreads: `${OLDER} nodes{id path line originalLine isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve
+  reviewThreads: `${OLDER} nodes{id path line originalLine diffSide isResolved isOutdated viewerCanReply viewerCanResolve viewerCanUnresolve
     comments(first:100){totalCount nodes{id body url state createdAt diffHunk author{login}}}}`,
 };
 const PAGES = 20; // 2,000 of each kind; past that the panel says so.
@@ -30,7 +30,7 @@ const listQuery = (state) => `query($owner:String!,$name:String!,$after:String,$
     mine:pullRequests(headRefName:$branch,states:[OPEN],first:10) @include(if:$hasBranch){nodes{${CARD}}}}}`;
 
 const DETAIL = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-  id number title url body state isDraft createdAt updatedAt headRefName baseRefName additions deletions changedFiles
+  id number title url body state isDraft createdAt updatedAt headRefName baseRefName baseRefOid headRefOid additions deletions changedFiles
   reviewDecision mergeable author{login}
   reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
   commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
@@ -45,7 +45,7 @@ export async function graphql(query, text = {}, typed = {}, { write = false } = 
   for (const [key, value] of Object.entries(typed)) args.push("-F", `${key}=${value}`);
   let result;
   try {
-    result = await exec("gh", args);
+    result = await localGh(args, { write });
   } catch (error) {
     throw new Error(`Couldn't run the GitHub CLI (gh): ${error.message ?? error}`);
   }
@@ -86,7 +86,7 @@ export async function readList(repo, state, branch, after = null) {
 
 const card = (pr) => ({ ...pr, checks: rollup(pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state) });
 
-export async function readPR(repo, number) {
+export async function readPR(repo, number, current = () => true) {
   const data = await graphql(DETAIL, nameOf(repo), { number });
   const pr = data.repository.pullRequest;
   if (!pr) throw new Error(`#${number} wasn't found`);
@@ -95,6 +95,7 @@ export async function readPR(repo, number) {
     let page = pr[kind];
     let nodes = page.nodes;
     for (let i = 1; page.pageInfo.hasPreviousPage && i < PAGES; i++) {
+      if (!current()) return null;
       const more = await graphql(
         `query($id:ID!,$before:String!){node(id:$id){... on PullRequest{${kind}(last:100,before:$before){${fields}}}}}`,
         { id: pr.id, before: page.pageInfo.startCursor },
@@ -109,12 +110,30 @@ export async function readPR(repo, number) {
   const contexts = pr.commits.nodes[0]?.commit.statusCheckRollup?.contexts;
   return {
     ...pr,
-    threads: pr.reviewThreads.map((t) => ({ ...t, line: t.line ?? t.originalLine, comments: t.comments.nodes })),
+    threads: pr.reviewThreads.map((t) => ({ ...t, comments: t.comments.nodes })),
     checks: (contexts?.nodes ?? []).filter(Boolean).map(check).sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state)),
     checksTotal: contexts?.totalCount ?? 0,
     waitingFor: pr.reviewRequests.nodes.map((r) => r?.requestedReviewer?.login ?? r?.requestedReviewer?.name).filter(Boolean),
     missing,
   };
+}
+
+// Positions can move between reading the conversation and clicking a path.
+export async function reviewIsCurrent(repo, pr, thread) {
+  const position = thread ? "node(id:$thread){... on PullRequestReviewThread{id path line diffSide isOutdated}}" : "";
+  invalidateGh();
+  try {
+    const data = await graphql(
+      `query($owner:String!,$name:String!,$number:Int!${thread ? ",$thread:ID!" : ""}){
+        repository(owner:$owner,name:$name){pullRequest(number:$number){id baseRefOid headRefOid}} ${position}}`,
+      { ...nameOf(repo), thread: thread?.id }, { number: pr.number },
+    );
+    const latest = data.repository?.pullRequest;
+    if (latest?.id !== pr.id || latest.baseRefOid !== pr.baseRefOid || latest.headRefOid !== pr.headRefOid) return false;
+    return !thread || ["id", "path", "line", "diffSide", "isOutdated"].every((key) => data.node?.[key] === thread[key]);
+  } catch {
+    return false;
+  }
 }
 
 // Says whether the reply is out, or waits in a review this person has started but not submitted.
@@ -125,13 +144,17 @@ export async function replyToThread(id, body) {
     {},
     { write: true },
   );
-  return { pending: data.addPullRequestReviewThreadReply?.comment?.state === "PENDING" };
+  const comment = data.addPullRequestReviewThreadReply?.comment;
+  if (!comment?.id) throw new Error("No reply confirmation. Check GitHub before retrying.");
+  return { pending: comment.state === "PENDING" };
 }
 
 export async function setResolved(id, resolved) {
   const name = resolved ? "resolveReviewThread" : "unresolveReviewThread";
   const data = await graphql(`mutation($id:ID!){${name}(input:{threadId:$id}){thread{id isResolved}}}`, { id }, {}, { write: true });
-  return data[name].thread.isResolved;
+  const thread = data[name]?.thread;
+  if (thread?.id !== id || thread.isResolved !== resolved) throw new Error("No thread confirmation. Check GitHub before retrying.");
+  return thread.isResolved;
 }
 
 // ── What the answers mean ─────────────────────────────────────────────────
@@ -169,17 +192,6 @@ export function timeline(pr, unresolvedOnly = false) {
     .filter((r) => r.submittedAt && (r.body?.trim() || r.state !== "COMMENTED"))
     .map((r) => ({ id: r.id, kind: "review", at: r.submittedAt, comment: { ...r, createdAt: r.submittedAt } }));
   return [...comments, ...reviews, ...threads].sort((a, b) => a.at.localeCompare(b.at));
-}
-
-// The GitHub repository a folder's remotes point to: where a fork's PRs go first, then origin.
-export function repositoryOf(remotes) {
-  const found = new Map();
-  for (const line of remotes.split(/\r?\n/)) {
-    const [, name, url] = /^(\S+)\s+(\S+)\s+\(fetch\)/.exec(line) ?? [];
-    const repo = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? "")?.[1];
-    if (repo) found.set(name, repo);
-  }
-  return found.get("upstream") ?? found.get("origin") ?? [...found.values()][0] ?? null;
 }
 
 // A comment as Markdown that loads nothing from the web: pictures become links, since fetching

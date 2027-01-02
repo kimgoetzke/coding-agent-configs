@@ -4,5 +4,10 @@ Copyright 2026 Stefano Ginella
 Git Panel and its test helpers from
 https://github.com/stefanoginella/herdr-powertools/tree/044d10d6dd30eca6675072d926757368a66eaf01
 (packages/git-panel/mods/git-panel and docs/tests).
-Apache License 2.0 (LICENSE). Modified to share the file tree view with Git Diff
-and run the tests locally.
+Apache License 2.0 (LICENSE). Modified for folder staging, shared file trees,
+consolidated repository selection, PR review, branch management and local tests.
+
+PR and Branches panels were adapted into prs/ and branches/. Their main,
+GitHub, Git and test files were modified for integration, review navigation
+and cleanup safety. See prs/NOTICE, branches/NOTICE and the respective
+LICENSE and LICENSE-Lucide.txt files.

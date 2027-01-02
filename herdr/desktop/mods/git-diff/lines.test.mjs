@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { events, view } from "./tests/mod-view.mjs";
 import * as diff from "./diff.js";
 import * as review from "./review.js";
+import * as syntax from "./syntax.js";
 import * as wrap from "./wrap.js";
 
 const main = new URL("./main.js", import.meta.url);
@@ -35,6 +36,8 @@ function canvas() {
   };
   const C = new Proxy({}, { get: (_, kind) => (...args) => {
     if (kind === "listStop") { stops.push(args[0]); return args[0]; }
+    if (kind === "tool") drawn.set(args[2], args[3]);
+    if (kind === "message") drawn.set("message", args[1]);
     return element();
   } });
   return { drawn, colors, stops, element, C };
@@ -73,6 +76,153 @@ function pane({ high = 5, more = {}, host = {} } = {}) {
   const marked = () => list.rows.map((el, i) => [i, el.node]).filter(([, node]) => node.children[0]?.children).filter(([, node]) => node.bg === "selected" || node.children[0].bg === "selected").map(([i]) => i);
   return { p, cx, settle, doc, lines, home, list, asked, told, draw, press, marked, ...kit };
 }
+
+// Two changed files on a remote checkout, opened through the same shared request as Git Panel.
+function comparison(more = {}, fixture = {}) {
+  const state = new Map(), patches = [], source = { kind: "compare", from: "a".repeat(40), to: "b".repeat(40) };
+  const h = pane({ more: { pending: {}, viewed: {}, splitScroll: { scroll_to_item() {} }, ...more }, host: {
+    syntax, panes: () => [], theme: () => h.colors, localStorage: { setItem() {} },
+    shared: key => state.get(key), setShared: (key, value) => state.set(key, value),
+    exec: async (cmd, args, { cwd, on }) => {
+      fixture.reads?.push(args);
+      if (fixture.error) return { code: 128, stderr: fixture.error, stdout: "" };
+      if (args.includes("--name-status")) return { code: 0, stdout: "M\0a\0M\0f\0" };
+      if (args.includes("--numstat")) return { code: 0, stdout: "2\t1\ta\0" + "2\t1\tf\0" };
+      patches.push([cmd, cwd, on, ...args.slice(-4)]);
+      return { code: 0, stdout: fixture.patch ? await fixture.patch() : PATCH.replace(" four", " " + "x".repeat(60)) };
+    },
+  } });
+  delete h.p.file; // Use the pane's actual file list, not the single-file fixture.
+  const opened = [];
+  h.cx.open_url = url => opened.push(url);
+  const draw = () => { h.drawn.clear(); h.p.draw(h.cx); };
+  let at = Date.now() - 100;
+  const open = async (review, path = "f") => {
+    state.set("git-diff.open", { tab: "tab", root: "/fork", on: "remote", source, path, group: null, at: ++at, review });
+    h.p.requests(h.cx);
+    await h.settle();
+    draw();
+    await h.settle();
+    draw();
+  };
+  return { ...h, draw, open, opened, patches, source, state };
+}
+
+test("PR comparisons use the exact local objects for every Git read, even in an existing comparison", async () => {
+  const reads = [];
+  const { open } = comparison({}, { reads });
+  await open(null);
+  assert.ok(reads.every(args => !args.includes("--no-replace-objects")));
+  reads.length = 0;
+  await open({ side: "right", line: 5 });
+  assert.ok(reads.length >= 3);
+  for (const args of reads) {
+    assert.ok(args.includes("--no-lazy-fetch"));
+    assert.ok(args.includes("--no-replace-objects"));
+  }
+});
+
+test("review requests jump once to the old or new line of the same comparison without taking focus", async () => {
+  const { open, asked, draw, lines, patches, source, p, cx, settle } = comparison();
+  await open({ side: "left", line: 5 });
+  assert.deepEqual(patches, [["git", "/fork", "remote", source.from, source.to, "--", "f"]]);
+  assert.equal(asked.at(-1), 3, "deletion");
+  await open({ side: "right", line: 5 });
+  assert.equal(asked.at(-1), 4, "addition");
+  await open({ side: "right", line: 21 });
+  assert.equal(asked.at(-1), 9, "second hunk");
+  assert.equal(lines.on, false);
+  asked.length = 0;
+  draw();
+  await open(undefined);
+  assert.deepEqual(asked, [], "no repeat jump on redraw or an ordinary open");
+  for (const command of ["next", "prev"]) {
+    p.command(command, cx); await settle(); draw();
+    assert.equal(asked.at(-1), 0);
+  }
+});
+
+test("a wrapped split review marks only the requested gutter, including with an existing wrap plan", async () => {
+  const { open, asked, list, p, cx, settle, draw } = comparison({ mode: "split", wrap: true });
+  const gutters = i => [0, 2].map(side => list.rows[i].node.children[side].children[0].text_color);
+  await open({ side: "right", line: 5 });
+  assert.equal(asked.at(-1), 5, "gap, heading and three wrapped fragments before the pair");
+  assert.deepEqual(gutters(5), ["muted", "accent"]);
+  await open({ side: "left", line: 5 });
+  assert.equal(asked.at(-1), 5);
+  assert.deepEqual(gutters(5), ["accent", "muted"]);
+  await open({ side: "left", line: 21 });
+  assert.equal(asked.at(-1), 11, "left context line 21 faces right line 22");
+  assert.deepEqual(gutters(11), ["accent", "muted"]);
+  p.command("next", cx); await settle(); draw(); await settle(); draw();
+  assert.equal(asked.at(-1), 0);
+  assert.deepEqual(gutters(11), ["muted", "muted"]);
+});
+
+const commentURL = "https://github.com/owner/repo/pull/123#discussion_r456";
+
+test("a review of a missing path never opens a different file or keeps the previous comparison visible", async () => {
+  const { open, opened, patches, drawn, state, cx } = comparison();
+  await open({ side: "right", line: 5 });
+  for (const path of ["gone.js", null]) {
+    await open({ side: "right", line: 5, url: commentURL }, path);
+    assert.equal(patches.length, 1, "no substitute patch");
+    assert.equal(state.get("git-diff.shown")?.tab, undefined);
+    assert.match(drawn.get("message"), /file.*comparison/i);
+    assert.deepEqual(opened, []);
+  }
+  drawn.get("Open on GitHub")(cx);
+  assert.deepEqual(opened, [commentURL]);
+});
+
+test("old review positions offer an explicit GitHub link, never a gap, the other side or an arbitrary URL", async () => {
+  const { open, opened, asked, drawn, cx, p, settle, draw } = comparison();
+  await open({ side: "right", line: 22, url: commentURL });
+  assert.equal(drawn.has("Open on GitHub"), false);
+  asked.length = 0;
+  for (const line of [undefined, 1, 22, 0, 5.5]) {
+    await open({ side: "left", line, url: commentURL });
+    assert.equal(typeof drawn.get("Open on GitHub"), "function", `left ${line}`);
+  }
+  assert.deepEqual(asked, []);
+  assert.deepEqual(opened, []);
+  drawn.get("Open on GitHub")(cx);
+  assert.deepEqual(opened, [commentURL]);
+  p.command("next", cx); await settle(); draw();
+  assert.equal(drawn.has("Open on GitHub"), false);
+  for (const url of ["javascript:alert(1)", commentURL.replace("https:", "http:"), commentURL.replace(".com", ".com.example.org"), commentURL.replace(".com", ".com@evil.org")]) {
+    await open({ side: "right", url });
+    assert.equal(drawn.has("Open on GitHub"), false, url);
+  }
+  assert.deepEqual(opened, [commentURL]);
+});
+
+test("a missing review commit shows Git's error and the web fallback instead of the cached diff", async () => {
+  const fixture = {};
+  const { open, opened, drawn, state, cx } = comparison({}, fixture);
+  await open({ side: "right", line: 5 });
+  fixture.error = "fatal: bad object";
+  await open({ side: "left", line: 5, url: commentURL });
+  assert.equal(drawn.get("message"), fixture.error);
+  assert.equal(state.get("git-diff.shown")?.tab, undefined);
+  assert.deepEqual(opened, []);
+  drawn.get("Open on GitHub")(cx);
+  assert.deepEqual(opened, [commentURL]);
+});
+
+test("a review arriving during a file change never jumps in the previous file's cached patch", async () => {
+  const fixture = {}, started = Promise.withResolvers(), release = Promise.withResolvers();
+  const { open, asked, drawn } = comparison({}, fixture);
+  await open(undefined, "f");
+  fixture.patch = async () => { started.resolve(); await release.promise; return "@@ -1 +1 @@\n-old\n+new\n"; };
+  const reading = open(undefined, "a");
+  await started.promise;
+  await open({ side: "right", line: 1, url: commentURL }, "a");
+  release.resolve();
+  await reading;
+  assert.equal(drawn.has("Open on GitHub"), false);
+  assert.equal(asked.at(-1), 2, "line one of file a is an addition, not the gap in f");
+});
 
 test("the lines are gaps, hunks and code, and the mark goes through all of them", () => {
   const { p, lines, draw, press, marked, asked, doc } = pane();
@@ -368,4 +518,10 @@ test("the pane says which file it shows, once for each, and nothing when it clos
   const writes = told.length;
   await p.close();
   assert.equal(told.length, writes);
+});
+
+test("a PR file without a thread never displays a missing comment warning", async () => {
+  const { open, drawn } = comparison();
+  await open({side:"right",line:null,url:commentURL});
+  assert.equal(drawn.has("Open on GitHub"),false);
 });

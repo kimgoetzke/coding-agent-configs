@@ -72,7 +72,12 @@ test("binary bytes survive index and working reads, refresh and cache cleanup", 
   assert.notEqual(c.asset, b.asset);
   await writeFile(file, Buffer.alloc(5 * 1024 * 1024 + 1));
   assert.match((await load(req, path, right)).error, /5 MiB/);
-  await discard([a, b, c]);
+  const replacement = run("git", ["hash-object", "-w", "--", path]).stdout.trim();
+  assert.equal(run("git", ["replace", a.id, replacement]).code, 0);
+  const exact = await load({ ...req, exact: true }, path, left);
+  assert.ok(exact.asset, exact.error);
+  assert.deepEqual(await readFile(join(root, exact.asset)), before);
+  await discard([a, b, c, exact]);
   assert.deepEqual(await readdir(join(root, "data", "git-diff")), []);
 });
 

@@ -16,8 +16,8 @@ const VIEW_TOOLS_WIDTH = 2 * 28 + VIEW_TOOL_GAP + 13; // Divider with 6px either
 const PANELS = {
   files: { label: "Files", icon: "mods/files/file.svg", width: 64 },
   changes: { label: "Changes", icon: "mods/changes/changes.svg", width: 86 },
-  prs: { label: "PRs", icon: "mods/pr-panel/icons/pull-request.svg", width: 62 },
-  branches: { label: "Branches", icon: "mods/branches-panel/icons/git-branch.svg", width: 92 },
+  prs: { label: "PRs", icon: "mods/git-panel/prs/icons/pull-request.svg", width: 62 },
+  branches: { label: "Branches", icon: "mods/git-panel/branches/icons/git-branch.svg", width: 92 },
 };
 
 function panelOrder() {
@@ -450,13 +450,14 @@ export default class Tabs extends View {
     }
     const request = this.pendingDiff;
     if (!request) return;
-    if (panel !== "changes" || !terminal || tab !== request.tab || Date.now() - request.at > 10000) {
+    const review = request.source.kind === "compare" && Boolean(request.review);
+    if (panel !== (review ? "prs" : "changes") || !terminal || tab !== request.tab || Date.now() - request.at > 10000) {
       this.pendingDiff = null;
       return;
     }
     if (!diff || !sameDiff(request, shared("git-diff.shown")?.[tab])) return;
     this.pendingDiff = null;
-    if (fresh && existing) {
+    if (!review && fresh && existing) {
       run("pane.close", { pane: diff.pane });
       run("pane.focus", { pane: terminal.pane });
       return;

@@ -1,7 +1,8 @@
-// Modified for this fork: Prism highlighting and a shared flat/tree file view.
+// Modified for this fork: Prism highlighting, shared tree view and PR thread navigation.
 // The diff pane: what the Git panel's selection changed, file by file, beside the terminals.
 // One a tab (props { tab }). What it shows is asked for through shared `git-diff.open`:
-//   { tab, root, on, source, path, group, at }
+//   { tab, root, on, source, path, group, at, review? }
+// A comparison may point to a PR comment: review { side: "left" | "right", line?, url }.
 // `source` is { kind: "work" } (what is not committed), { kind: "commit", sha, parent, title,
 // sub }, { kind: "compare", from, to, title, sub } (two commit IDs, the older one first),
 // { kind: "branch", branch, base } (two full refs), { kind: "stash", sha, title, sub } or
@@ -200,28 +201,35 @@ export default class GitDiff extends View {
   }
 
   git(args) {
-    return exec("git", [...READ, ...args], { cwd: this.req.root, on: this.req.on });
+    return this.gitOf(this.req, args);
   }
 
   // The same for the request `req`, which may no longer be the one shown when it answers.
   gitOf(req, args) {
-    return exec("git", [...READ, ...args], { cwd: req.root, on: req.on });
+    const flags = req.exact ? ["--no-lazy-fetch", "--no-replace-objects"] : [];
+    return exec("git", [...READ, ...flags, ...args], { cwd: req.root, on: req.on });
   }
 
   // A request from the Git panel, or the one kept from last time.
   take(o, cx) {
+    // PR comparisons must never reuse a patch read with replacements or implicit fetching.
+    const exact = o.source.kind === "compare" && Boolean(o.review || o.exact);
     const same = o.source.kind !== "branch" && this.req && this.req.root === o.root && (this.req.on ?? null) === (o.on ?? null) && sourceKey(this.req.source) === sourceKey(o.source);
     // The way back from a file's history is what the pane showed before it.
     const past = o.source.kind === "history";
     if (!past) this.before = null;
     else if (this.req && this.req.source.kind !== "history") this.before = { ...this.req, path: this.cur?.path ?? null, group: this.cur?.group ?? null, scope: this.scope };
-    this.req = { root: o.root, on: o.on ?? null, source: o.source };
+    if (same && !!this.req.exact !== exact) this.doc = null;
+    this.req = { root: o.root, on: o.on ?? null, source: o.source, exact };
     this.scope = o.scope ?? "auto"; this.range = null; this.error = null;
     this.actionError = null;
     this.reviewKey = o.source.kind === "branch" ? review.storeKey(this.req) : null;
-    this.want = { path: o.path ?? null, group: o.group ?? null };
-    this.remember("last", JSON.stringify({ ...this.req, path: o.path ?? null, group: o.group ?? null }));
-    if (!same) { this.groups = []; this.cur = null; this.doc = null; this.whole = false; this.loaded = false; this.hist = null; this.stepId = null; }
+    // A comment belongs to this open only, never to a saved comparison or history's Back.
+    if (this.thread) this.scrollGoal = null;
+    this.thread = null;
+    this.want = { path: o.path ?? null, group: o.group ?? null, review: o.source.kind === "compare" ? o.review : null };
+    if (!this.want.review) this.remember("last", JSON.stringify({ ...this.req, path: o.path ?? null, group: o.group ?? null }));
+    if (!same || (this.want.review && this.cur?.path !== o.path)) { this.groups = []; this.cur = null; this.doc = null; this.whole = false; this.loaded = false; this.hist = null; this.stepId = null; }
     // The commit to show: the one asked for, else the one shown, else the newest.
     this.wantStep = past ? o.pick ?? o.source.at ?? this.stepId : null;
     if (past) this.keepStep(this.wantStep);
@@ -275,7 +283,15 @@ export default class GitDiff extends View {
     this.listing = true; this.listedAt = Date.now();
     cx.spawn(async (cx) => {
       try { await this.read(cx, req, s); }
-      catch (e) { if (this.req === req) this.error = String(e?.message ?? e); }
+      catch (e) {
+        if (this.req === req) {
+          this.error = String(e?.message ?? e);
+          if (this.want?.review) {
+            this.thread = { unavailable: true, url: this.want.review.url };
+            this.cur = null; this.doc = null; this.want = null;
+          }
+        }
+      }
       this.cost = Date.now() - this.listedAt;
       // Whatever happened above, the next one can start: a request for another commit ends
       // this one early, and must not leave the pane waiting for ever.
@@ -341,17 +357,29 @@ export default class GitDiff extends View {
     groups = groups.filter((g) => g.files.length);
     this.groups = groups; this.error = null; this.loaded = true;
     this.prune();
-    // The file asked for, else the one shown, else the first.
+    // Only a normal file request may fall back to the current or first file.
     const all = this.all(), want = this.want;
-    this.want = null;
     const found = (w) => (w?.path ? all.find((f) => f.path === w.path && (!w.group || f.group === w.group)) ?? all.find((f) => f.path === w.path) : null);
-    const next = found(want) ?? found(this.cur) ?? all[0] ?? null;
+    const requested = found(want);
+    if (want?.review && !requested) throw new Error("The file for this comment isn't in the comparison.");
+    this.want = null;
+    const next = requested ?? found(this.cur) ?? all[0] ?? null;
     if (!next) { this.cur = null; this.doc = null; return; }
     const other = !this.cur || next.path !== this.cur.path || next.group !== this.cur.group;
-    if (other) { this.whole = false; this.cur = { group: next.group, path: next.path }; }
+    if (other) { this.whole = false; this.doc = null; this.cur = { group: next.group, path: next.path }; }
     // A commit's file never changes; an uncommitted one is read again every time, since the
     // same line can be edited twice and the list would look the same.
+    const cur = this.cur;
+    if (want?.review) this.remember("last", JSON.stringify({ ...req, ...cur }));
     if (other || !this.doc || s.kind === "work") await this.open(cx, other);
+    if (want?.review && this.req === req && this.cur === cur && this.doc) {
+      const { side, line, url } = want.review;
+      if (line === null) return; // File list, not a comment.
+      // Match only the named side, even when the other side has the same number.
+      const target = side === "left" ? { old: line } : side === "right" ? { next: line } : null;
+      this.thread = target && Number.isSafeInteger(line) && line > 0 && diff.place(this.doc.unified, target) >= 0
+        ? { target, jump: true } : { unavailable: true, url };
+    }
   }
 
   // ---- one file's history
@@ -537,7 +565,7 @@ export default class GitDiff extends View {
       if (f.mark !== "!" && /\.(png|jpe?g|gif|webp)$/i.test(f.path)) {
         const sides = images.sides(s, f, cur.group, this.range, this.step());
         pictures = await Promise.all(sides.map(side => images.load(req, f.path, side,
-          previous.find(p => p.path === f.path && p.label === side.label))));
+          previous.find(p => p.path === f.path && p.label === side.label && !!p.exact === !!req.exact))));
         raw = JSON.stringify(pictures.map(p => [p.label, p.id, p.error]));
         parsed = { binary: true, hunks: [] };
       } else if (s.kind === "work" && f.untracked) {
@@ -646,7 +674,8 @@ export default class GitDiff extends View {
     this.gapBusy = { doc, hunk: row.hunk };
     cx.spawn(async (cx) => {
       try {
-        const result = await sh(["-c", READ_CONTEXT, "git-diff-context", doc.oldBlob, String(first), String(last)], { cwd: req.root, on: req.on });
+        const script = req.exact ? "export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1\n" + READ_CONTEXT : READ_CONTEXT;
+        const result = await sh(["-c", script, "git-diff-context", doc.oldBlob, String(first), String(last)], { cwd: req.root, on: req.on });
         const lines = result.stdout.replace(/\n$/, "").split("\n");
         if (result.code !== 0 || lines.length !== count) throw new Error("Couldn't read the unchanged lines from Git.");
         if (this.doc !== doc || this.req !== req) return;
@@ -702,6 +731,8 @@ export default class GitDiff extends View {
 
   select(f, cx) {
     if (!f || (this.cur && this.cur.path === f.path && this.cur.group === f.group)) return;
+    this.thread = null;
+    if (this.want?.review) this.want = null;
     this.cur = { group: f.group, path: f.path }; this.whole = false; this.doc = null; this.actionError = null;
     this.remember("last", JSON.stringify({ ...this.req, path: f.path, group: f.group }));
     cx.spawn(async (cx) => { await this.open(cx, true); cx.notify(); });
@@ -1207,6 +1238,14 @@ export default class GitDiff extends View {
         .when(!this.doc?.pictures, (x) => x.child(this.button(t, "gd-whole", compact ? null : ICON("whole"), this.whole ? "Show changes only (W)" : "Show the whole file (W)", "whole", { label: "Whole file", on: this.whole }))));
   }
 
+  unavailableThread(t) {
+    const { url } = this.thread;
+    const link = typeof url === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?:[/?#][^\s\\]*)?$/i.test(url);
+    return h_flex().flex_none().px(10).py(4).gap(6).items_center().bg(t.surface)
+      .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).child("Comment position unavailable in this diff."))
+      .when(link, e => e.child(C.tool(t, "gd-comment-web", "Open on GitHub", cx => cx.open_url(url), { press: () => this.press() })));
+  }
+
   reviewBar(t) {
     const r = this.range, state = this.reviewState ?? {}, count = (state.notes ?? []).length;
     const marked = r && state.checkpoint?.tip === r.tip && state.checkpoint.fork === r.fork;
@@ -1391,8 +1430,10 @@ export default class GitDiff extends View {
 
   tint(kind, t) { return kind === "+" ? t.ansi2 + "40" : kind === "-" ? t.ansi1 + "40" : null; }
 
-  number(n, t) {
-    return div().w(NUMBER).flex_none().pr(8).text_right().text_color(t.muted).child(n === undefined || n === null ? "" : String(n));
+  number(n, t, side) {
+    const here = n != null && this.thread?.target?.[side] === n;
+    return div().w(NUMBER).flex_none().pr(8).text_right().text_color(here ? t.accent : t.muted)
+      .when(here, e => e.bg(t.selected).font_semibold()).child(n == null ? "" : String(n));
   }
 
   unifiedRow(doc, row, t, part, ends) {
@@ -1400,7 +1441,7 @@ export default class GitDiff extends View {
     if (row.kind === "hunk") return this.hunk(doc, row, t);
     const bg = this.tint(row.kind, t);
     return h_flex().w_full().h(ROW).flex_none().items_center().when(Boolean(bg), (e) => e.bg(bg))
-      .child(this.number(part ? null : row.old, t)).child(this.number(part ? null : row.next, t))
+      .child(this.number(part ? null : row.old, t, "old")).child(this.number(part ? null : row.next, t, "next"))
       .child(div().w(SIGN).flex_none().text_color(row.kind === "+" ? t.ansi2 : row.kind === "-" ? t.ansi1 : t.dim).child(part || row.kind === " " ? "" : row.kind === "-" ? "−" : "+"))
       .child(this.text(doc, row, t, part, ends));
   }
@@ -1415,7 +1456,7 @@ export default class GitDiff extends View {
   splitRow(doc, row, t, part, ends, scrollWidth) {
     if (row.kind === "gap") return this.gap(doc, row, t);
     if (row.kind === "hunk") return this.hunk(doc, row, t);
-    const half = (side, cuts) => {
+    const half = (side, cuts, column) => {
       const el = h_flex().flex_1().flex_basis(0).min_w(0).h_full().overflow_hidden().items_center();
       if (!side) return el.bg(t.raised + "70");
       const bg = this.tint(side.kind, t);
@@ -1424,9 +1465,9 @@ export default class GitDiff extends View {
       // Keep the number outside the viewport. The zero-width child marks the start for a new file.
       const code = scrollWidth ? h_flex().flex_1().min_w(0).h_full().items_center().overflow_scroll().track_scroll(this.splitScroll)
         .child(div().w(0).flex_none()).child(text.w(scrollWidth)) : text;
-      return el.when(Boolean(bg), (e) => e.bg(bg)).child(this.number(part ? null : side.n, t)).child(code);
+      return el.when(Boolean(bg), (e) => e.bg(bg)).child(this.number(part ? null : side.n, t, column)).child(code);
     };
-    return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0])).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1]));
+    return h_flex().w_full().h(ROW).flex_none().child(half(row.left, ends?.[0], "old")).child(div().w(1).h_full().flex_none().bg(t.border)).child(half(row.right, ends?.[1], "next"));
   }
 
   // Keep the logical row at the top when reflow changes its visual index.
@@ -1542,6 +1583,15 @@ export default class GitDiff extends View {
     const before = this.drawn;
     this.lined = { rows, plan, doc, side };
     this.keepLine(before);
+    if (this.thread?.jump && this.size) {
+      this.thread.jump = false;
+      const index = diff.place(rows, this.thread.target);
+      if (index >= 0) {
+        this.line = { rows, i: index };
+        this.scrollGoal = this.wrap && this.wrapJob?.rows === rows ? { doc, rows, index } : null;
+        this.scroll.scroll_to_item(this.span(plan, index)[0], "top");
+      }
+    }
     this.drawn = { rows, plan, height: ROW };
     const textWidth = (doc.widest + 2) * CHAR;
     const room = this.diffWidth(), codeRoom = (room - 1) / 2 - NUMBER;
@@ -1615,6 +1665,7 @@ export default class GitDiff extends View {
         .when(this.listShown(), (e) => e.child(this.hist ? this.timeline(t) : this.list(t)))
         .child(v_flex().flex_1().min_w(0).min_h(0)
           .child(this.hist ? this.stepBar(t) : this.bar(t))
+          .when(Boolean(this.thread?.unavailable), e => e.child(this.unavailableThread(t)))
           .when(Boolean(this.actionError), (e) => e.child(h_flex().flex_none().px(10).py(5).gap(6).items_center().bg(t.surface)
             .child(div().flex_1().min_w(0).text_size(11).text_color(t.ansi1).child(this.actionError))
             .child(C.icon(t, "gd-dismiss-error", CHROME("x"), "Dismiss", () => { this.actionError = null; }, { place: "row", press: () => this.press() }))))

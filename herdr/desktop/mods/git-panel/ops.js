@@ -48,7 +48,7 @@ const LONG = 120000;
 const NET = 'GIT_TERMINAL_PROMPT=0; export GIT_TERMINAL_PROMPT; exec git "$@"';
 
 export function request(r) {
-  setShared(KEY, { ...r, at: Date.now() });
+  setShared(KEY, { ...r, requestedAt: Date.now() });
 }
 
 export const waiting = () => Boolean(shared(KEY));
@@ -58,7 +58,7 @@ export const waiting = () => Boolean(shared(KEY));
 export function take(mine) {
   const r = shared(KEY);
   if (!r) return null;
-  const fresh = Date.now() - (r.at ?? 0) < FRESH;
+  const fresh = Date.now() - (r.requestedAt ?? 0) < FRESH;
   if (fresh && !mine(r)) return null;
   setShared(KEY, null);
   return fresh ? r : null;
@@ -159,7 +159,7 @@ function discardCollision(deleted, entries, ignoreCase) {
 
 // Runs a request. { unmerged: true } asks the panel for a second confirmation.
 // Otherwise resolves with { error }, or with {} or { note } (something to say).
-export async function perform(r) {
+export async function perform(r, current) {
   const at = { cwd: r.root, on: r.on };
   const git = (args) => exec("git", [...READ, ...args], at);
   // A path is that file and no other: without this git reads `*`, `[` and a first `:` in a
@@ -173,6 +173,7 @@ export async function perform(r) {
   try {
     const why = await refused(r, git);
     if (why) return why;
+    if (current && !current()) return { error: "Checkout or selection changed. Select the branch again." };
     switch (r.op) {
       case "fetch": return done(await net(["fetch", "--all", "--prune"]), "The fetch failed");
       case "pull": return done(await net(["pull", "--ff-only"]), "The pull failed");

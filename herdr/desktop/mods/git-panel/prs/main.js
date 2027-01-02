@@ -1,9 +1,14 @@
 // Pull requests of the active space's repository: a list, and for one of them its state, its
 // checks and everything said on it. Two things write to GitHub, each on a click only:
 // replying to a code thread, and resolving or reopening one.
-import { View, div, svg } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Textarea, TextareaState, TextView } from "gpui-base";
-import { checking, exec, layout, panes, settings, shared, spaces, theme } from "herdr";
+import { appHome, checking, readTextFile, settings, shared, spaces, theme } from "herdr";
+import * as C from "../controls.js";
+import { FileTree } from "../file-tree.js";
+import { checkoutGit, comparison } from "./review.js";
+import { openReview, panelPlace, panelShown, placeKey } from "../panels.js";
+import { repositoryOf, invalidateGh } from "../github-local.js";
 import {
   REPLY_LIMIT,
   STATES,
@@ -12,7 +17,7 @@ import {
   readPR,
   readable,
   replyToThread,
-  repositoryOf,
+  reviewIsCurrent,
   setResolved,
   timeline,
   who,
@@ -23,26 +28,23 @@ const ASK_MS = 5000; // A request older than this is over, as after a restart.
 const HUNK_LINES = 6; // A comment is about the end of its hunk, which can be very long.
 const TEXT = { caption: 11, small: 12, body: 13 };
 
-const Icon = (name, size = 14) => svg(`mods/pr-panel/icons/${name}.svg`).size(size).flex_none();
-
-// Hidden panels don't ask GitHub for anything.
-export function shown(node, mod) {
-  if (!node || node.hidden) return false;
-  if (node.content?.mod === mod) return true;
-  const children = node.children ?? [];
-  if (node.type !== "stack") return children.some((child) => shown(child, mod));
-  return shown(children.find((child) => child.id === node.active) ?? children[0], mod);
-}
+const iconPath = (name) => `mods/git-panel/prs/icons/${name}.svg`;
+const Icon = (name, size = 14) => svg(iconPath(name)).size(size).flex_none();
+const activeSpace = () => spaces().find((s) => s.active);
+const activeTab = () => activeSpace()?.tabs?.find((t) => t.active)?.id;
+const targetKey = () => JSON.stringify([activeSpace()?.id, activeTab(), placeKey(panelPlace())]);
 
 // Links come from GitHub's users and from CI: only web pages open.
 const openWeb = (url, cx) => {
   if (/^https?:\/\//i.test(url ?? "")) cx.open_url(url);
 };
 
-export default class PullRequests extends View {
+export default class PullRequests {
   init(_props, cx) {
-    this.state = STATES[localStorage.getItem("state")] ? localStorage.getItem("state") : "open";
-    this.folders = new Map(); // space -> its last terminal's place, kept while a tab without one shows
+    // An async completion can run after another slot has rendered.
+    this.storage = localStorage;
+    this.state = STATES[this.storage.getItem("state")] ? this.storage.getItem("state") : "open";
+    this.tree = new FileTree();
     this.key = null;
     this.repo = null;
     this.branch = null;
@@ -51,7 +53,6 @@ export default class PullRequests extends View {
     this.pr = null;
     this.opening = null;
     this.openRepo = null; // the open PR's repository, where it was asked for by name
-    this.wanted = null; // { number, repo } asked for by another mod, until its space's folder is known
     this.asked = 0;
     this.error = null;
     this.loading = false;
@@ -63,7 +64,7 @@ export default class PullRequests extends View {
     this.writing = null; // the thread being changed on GitHub
     this.note = null; // { thread, text, error }
     try {
-      this.drafts = JSON.parse(localStorage.getItem("drafts") ?? "{}") ?? {};
+      this.drafts = JSON.parse(this.storage.getItem("drafts") ?? "{}") ?? {};
     } catch {
       this.drafts = {};
     }
@@ -82,11 +83,10 @@ export default class PullRequests extends View {
   // It waits for its space to be the shown one, and for a reply that is being sent.
   takeAsk(cx) {
     const ask = shared("pr-panel.open");
-    if (!ask || ask.at === this.asked || Date.now() - ask.at > ASK_MS || this.writing) return;
-    if (spaces().find((s) => s.active)?.id !== ask.space) return;
+    if (!ask || ask.at === this.asked || Date.now() - ask.at > ASK_MS || this.writing || !panelShown("prs")) return;
+    if (activeSpace()?.id !== ask.space || !Number.isSafeInteger(ask.number) || ask.number < 1 || !/^[\w.-]+\/[\w.-]+$/.test(ask.repo)) return;
     this.asked = ask.at;
-    this.wanted = { number: ask.number, repo: ask.repo };
-    this.key = JSON.stringify(this.place());
+    this.key = targetKey();
     this.turnTo(ask.number, ask.repo);
     this.refresh(cx);
   }
@@ -99,40 +99,31 @@ export default class PullRequests extends View {
   saveDraft(thread, text) {
     if (text) this.drafts[thread] = text;
     else delete this.drafts[thread];
-    localStorage.setItem("drafts", JSON.stringify(this.drafts));
+    this.storage.setItem("drafts", JSON.stringify(this.drafts));
   }
 
   // ── Reading ───────────────────────────────────────────────────────────────
 
-  // Where the active space's terminal is now.
-  place() {
-    const space = spaces().find((s) => s.active);
-    if (!space) return null;
-    const tab = space.tabs?.find((t) => t.active)?.id;
-    const here = panes().filter((p) => p.tab === tab && p.cwd);
-    const pane = here.find((p) => p.focused) ?? here[0];
-    if (pane) this.folders.set(space.id, { folder: pane.cwd, branch: pane.branch ?? null });
-    const last = this.folders.get(space.id) ?? { folder: space.folder, branch: null };
-    return { machine: space.machine ?? null, ...last };
-  }
-
   look(cx) {
-    if (!shown(layout(), "pr-panel")) return;
-    const place = this.place();
-    const key = JSON.stringify(place);
+    // No parallel discovery read may overwrite a completed mutation.
+    if (this.writing || !panelShown("prs")) return;
+    const key = targetKey();
     if (key !== this.key) {
       this.key = key;
+      // Explicit links can target another fork, but only in the original context.
+      if (!this.opening || this.openRepo) this.leave(null);
+      this.list = this.pr = null;
       this.refresh(cx);
-    } else if (!this.loading && !this.writing && Date.now() - this.read > REFRESH_MS) this.refresh(cx);
+    } else if (!this.loading && Date.now() - this.read > REFRESH_MS) this.refresh(cx);
   }
 
   // Finds the repository again, then reads what is on screen: the open PR, or the list.
   refresh(cx) {
-    const place = this.place();
+    const place = panelPlace();
     this.load(cx, async (current) => {
-      if (!place?.folder) return this.leave("No space is open.");
-      const git = (args) => exec("git", args, { cwd: place.folder, on: place.machine, timeout: 10000 });
-      const [remotes, head] = await Promise.all([git(["remote", "-v"]), git(["branch", "--show-current"])]);
+      if (this.openRepo) return this.readOne(this.opening, current);
+      if (!place?.folder) return this.leave("No checkout selected.");
+      const [remotes, head] = await Promise.all([checkoutGit(place, "remote", "-v"), checkoutGit(place, "branch", "--show-current")]);
       if (!current()) return;
       if (remotes.code !== 0) {
         if (/not a git repository/i.test(remotes.stderr ?? "")) return this.leave("This space isn't in a Git repository.");
@@ -142,8 +133,6 @@ export default class PullRequests extends View {
       if (!repo) return this.leave("This repository has no github.com remote.");
       if (repo !== this.repo) this.leave(null);
       this.repo = repo;
-      if (this.wanted) this.turnTo(this.wanted.number, this.wanted.repo);
-      this.wanted = null;
       this.branch = head.code === 0 ? head.stdout.trim() || null : null;
       await (this.opening ? this.readOne(this.opening, current) : this.readAll(current));
     });
@@ -152,24 +141,28 @@ export default class PullRequests extends View {
   // Nothing of the previous repository may stay on screen.
   leave(reason) {
     Object.assign(this, { repo: null, branch: null, reason, list: null, pr: null, opening: null, openRepo: null, replyTo: null, note: null });
-    if (reason) this.wanted = null;
+  }
+
+  current() {
+    return panelShown("prs") && this.key === targetKey();
   }
 
   load(cx, job) {
+    if (!this.current()) return;
     const token = ++this.token;
-    const current = () => token === this.token;
+    const current = () => token === this.token && this.current();
     this.loading = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await job(current);
+        if (current()) await job(current);
         if (current()) this.error = null;
       } catch (error) {
         if (current()) this.error = String(error?.message ?? error);
       }
-      if (!current()) return;
+      if (token !== this.token) return;
       this.loading = false;
-      this.read = Date.now();
+      this.read = current() ? Date.now() : 0;
       cx.notify();
     });
   }
@@ -180,8 +173,13 @@ export default class PullRequests extends View {
   }
 
   async readOne(number, current) {
-    const pr = await readPR(this.openRepo ?? this.repo, number);
-    if (current()) this.pr = pr;
+    const repo = this.openRepo ?? this.repo;
+    const pr = await readPR(repo, number, current);
+    if (!pr || !current()) return;
+    if (this.open.files) pr.range = await comparison(panelPlace(), repo, pr, current);
+    if (!current()) return;
+    this.pr = pr;
+    if (this.replyTo && !pr.threads.some((t) => t.id === this.replyTo && t.viewerCanReply)) this.replyTo = null;
   }
 
   more(cx) {
@@ -195,10 +193,11 @@ export default class PullRequests extends View {
   }
 
   pick(state, cx) {
+    if (!this.current() || !this.repo || this.opening) return;
     this.state = state;
-    localStorage.setItem("state", state);
+    this.storage.setItem("state", state);
     this.list = null;
-    this.load(cx, (current) => this.readAll(current));
+    this.refresh(cx);
   }
 
   show(number, cx) {
@@ -207,13 +206,20 @@ export default class PullRequests extends View {
   }
 
   back(cx) {
-    Object.assign(this, { opening: null, openRepo: null, wanted: null, pr: null, error: null, replyTo: null, note: null });
-    this.load(cx, (current) => this.readAll(current));
+    this.leave(null);
+    this.error = null;
+    this.read = 0;
+    if (!this.writing) this.refresh(cx);
   }
 
   // ── Writing ───────────────────────────────────────────────────────────────
 
+  canWrite(thread) {
+    return this.current() && !this.loading && !this.error && this.pr?.threads.includes(thread);
+  }
+
   startReply(thread, cx) {
+    if (this.writing || !this.canWrite(thread)) return;
     this.replyTo = thread.id;
     this.note = null;
     this.editor.set_value(this.drafts[thread.id] ?? "");
@@ -223,29 +229,41 @@ export default class PullRequests extends View {
 
   // One write at a time, so a double click can't post twice.
   write(thread, cx, job) {
-    if (this.writing) return;
+    if (this.writing || !this.canWrite(thread)) return;
     this.writing = thread.id;
     this.note = null;
-    const number = this.opening;
     cx.notify();
     cx.spawn(async (cx) => {
-      let done = false;
       try {
+        if (!this.canWrite(thread)) return;
+        if (!this.openRepo) {
+          const remotes = await checkoutGit(panelPlace(), "remote", "-v");
+          if (!this.canWrite(thread)) return;
+          if (remotes.code !== 0 || repositoryOf(remotes.stdout) !== this.repo) {
+            throw new Error("Cannot verify this checkout. Refresh before retrying.");
+          }
+        }
         const text = await job();
-        done = true;
+        if (!this.canWrite(thread)) {
+          this.read = 0;
+          return;
+        }
         this.note = text ? { thread: thread.id, text } : null;
+        this.load(cx, (current) => this.readOne(this.opening, current));
       } catch (error) {
-        this.note = { thread: thread.id, error: true, text: String(error?.message ?? error) };
+        if (this.canWrite(thread)) this.note = { thread: thread.id, error: true, text: String(error?.message ?? error) };
+      } finally {
+        this.writing = null;
+        this.look(cx);
+        cx.notify();
       }
-      this.writing = null;
-      // Read again even if this PR's last read is still under way: that one may predate the change.
-      if (done && number && this.opening === number) this.load(cx, (current) => this.readOne(number, current));
-      cx.notify();
     });
   }
 
   sendReply(thread, cx) {
-    const body = this.editor.value().trim();
+    if (!thread.viewerCanReply || this.replyTo !== thread.id || !this.canWrite(thread)) return;
+    const draft = this.editor.value();
+    const body = draft.trim();
     if (!body) return;
     if (body.length > REPLY_LIMIT) {
       this.note = { thread: thread.id, error: true, text: `Replies here can have at most ${REPLY_LIMIT} characters.` };
@@ -254,8 +272,8 @@ export default class PullRequests extends View {
     }
     this.write(thread, cx, async () => {
       const { pending } = await replyToThread(thread.id, body);
-      this.saveDraft(thread.id, "");
-      if (this.replyTo === thread.id) {
+      if (this.drafts[thread.id] === draft) this.saveDraft(thread.id, "");
+      if (this.replyTo === thread.id && this.editor.value() === draft) {
         this.replyTo = null;
         this.editor.set_value("");
       }
@@ -266,8 +284,8 @@ export default class PullRequests extends View {
   toggleResolved(thread, cx) {
     this.write(thread, cx, async () => {
       const resolved = await setResolved(thread.id, !thread.isResolved);
-      const live = this.pr?.threads.find((t) => t.id === thread.id);
-      if (live) live.isResolved = resolved;
+      if (!this.canWrite(thread)) return;
+      thread.isResolved = resolved;
       delete this.open[thread.id];
       return null;
     });
@@ -306,52 +324,28 @@ export default class PullRequests extends View {
   }
 
   iconButton(id, icon, label, onClick, t) {
-    return div()
-      .id(id)
-      .size(26)
-      .flex_none()
-      .flex()
-      .items_center()
-      .justify_center()
-      .rounded(6)
-      .text_color(t.muted)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .accessibility_label(label)
-      .tooltip(label)
-      .on_click((_e, cx) => {
-        cx.stop_propagation();
-        onClick(cx);
-      })
-      .child(Icon(icon, 14));
+    return C.icon(t, id, iconPath(icon), label, onClick).size(26);
   }
 
   textButton(id, label, onClick, t, { on = false, disabled = false } = {}) {
-    return div()
-      .id(id)
-      .flex_none()
-      .px(8)
-      .py(3)
+    return C.control(t, id, onClick, { name: label, off: disabled, hover: (s) => s.bg(t.hover).text_color(t.foreground) })
+      .px(7)
+      .py(2)
       .rounded(6)
       .text_size(TEXT.small)
-      .text_color(disabled ? t.dim : on ? t.foreground : t.muted)
+      .text_color(on ? t.foreground : t.muted)
       .when(on, (el) => el.bg(t.selected))
-      .when(!disabled, (el) =>
-        el
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => {
-            cx.stop_propagation();
-            onClick(cx);
-          }),
-      )
       .child(label);
   }
 
   refreshButton(t) {
-    return this.loading
+    return this.loading || this.writing
       ? div().size(26).flex_none().flex().items_center().justify_center().child(Icon("spinner", 13).text_color(t.dim).spin(900))
-      : this.iconButton("pr-refresh", "refresh", "Refresh", (cx) => this.refresh(cx), t);
+      : this.iconButton("pr-refresh", "refresh", "Refresh", (cx) => {
+          if (this.writing || this.loading) return;
+          invalidateGh();
+          this.refresh(cx);
+        }, t);
   }
 
   bar(t) {
@@ -409,6 +403,7 @@ export default class PullRequests extends View {
   }
 
   row(pr, t) {
+    const list = this.list;
     const look = this.lookOf(pr, t);
     const review = pr.state === "OPEN" ? this.reviewOf(pr, t) : null;
     return h_flex()
@@ -421,7 +416,9 @@ export default class PullRequests extends View {
       .rounded(8)
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.show(pr.number, cx))
+      .on_click((_e, cx) => {
+        if (this.list === list && !this.opening && this.current()) this.show(pr.number, cx);
+      })
       .child(div().pt(2).flex_none().child(Icon(look.icon, 14).text_color(look.color)))
       .child(
         v_flex()
@@ -464,6 +461,7 @@ export default class PullRequests extends View {
         this.markdown(`pr-text-${pr.id}`, pr.body?.trim() ? pr.body : "No description.", t),
       ]),
       ...this.section("checks", "Checks", checkSummary, failed > 0, t, () => this.checkRows(pr, t), failed ? t.ansi1 : null),
+      ...this.section("files", "Files changed", String(pr.changedFiles), false, t, () => this.fileRows(pr, t)),
       ...this.section(
         "comments",
         "Comments",
@@ -528,6 +526,16 @@ export default class PullRequests extends View {
 
   fold(id, byDefault, cx) {
     this.open[id] = !this.isOpen(id, byDefault);
+    if (id === "files" && this.open.files && this.pr) {
+      const pr = this.pr, repo = this.openRepo ?? this.repo;
+      const current = () => this.current() && pr === this.pr;
+      cx.spawn(async (cx) => {
+        const range = await comparison(panelPlace(), repo, pr, current);
+        if (current()) pr.range = range;
+        else if (this.pr === pr) this.read = 0;
+        cx.notify();
+      });
+    }
     cx.notify();
   }
 
@@ -547,8 +555,51 @@ export default class PullRequests extends View {
       .on_click((_e, cx) => this.fold(id, byDefault, cx))
       .child(Icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
       .child(div().font_medium().child(label))
-      .child(div().text_size(TEXT.small).text_color(color ?? t.dim).child(detail));
+      .child(div().text_size(TEXT.small).text_color(color ?? t.dim).child(detail))
+      .when(id === "files" && open, (el) => el.child(div().flex_1()).child(this.tree.button(t, "git-panel")));
     return open ? [header, ...build()] : [header];
+  }
+
+  review(pr, path, thread, cx) {
+    const navigation = this.navigation = {};
+    const current = () => this.navigation === navigation && this.pr === pr && this.current();
+    if (!current()) return;
+    const tab = activeTab(), repo = this.openRepo ?? this.repo;
+    const url = thread?.comments[0]?.url || `${pr.url}/files`;
+    if (thread && (thread.isOutdated !== false || !Number.isSafeInteger(thread.line) || thread.line < 1 ||
+        !["LEFT", "RIGHT"].includes(thread.diffSide))) return openWeb(url, cx);
+    cx.spawn(async (cx) => {
+      const range = await comparison(panelPlace(), repo, pr, current);
+      if (!current()) return;
+      const file = range?.files.find((f) => f.path === path);
+      if (!file || !tab || (pr.range && pr.range.from !== range.from)) return openWeb(url, cx);
+      const { root, on, from, to } = range;
+      const side = thread ? thread.diffSide.toLowerCase() : file.mark === "D" ? "left" : "right";
+      if ((file.mark === "D" && side === "right") || (file.mark === "A" && side === "left")) return openWeb(url, cx);
+      const line = thread?.line ?? null;
+      const installed = await readTextFile(`${appHome()}/mods/git-diff/mod.json`).catch(() => null);
+      if (!current()) return;
+      const verified = installed && await reviewIsCurrent(repo, pr, thread);
+      if (!current()) return;
+      if (!verified || !openReview({ root, on, from, to, path, line, side, tab, url }, cx)) openWeb(url, cx);
+    });
+  }
+
+  fileRows(pr, t) {
+    const range = pr.range;
+    if (range === undefined) return [this.message("Loading files…", t.dim)];
+    if (!range) return [this.textButton("pr-files-web", "View files on GitHub", (cx) => openWeb(`${pr.url}/files`, cx), t)];
+    if (!range.files.length) return [this.message("No changed files.", t.dim)];
+    this.tree.begin([range.on, range.root, pr.id, range.from, range.to]);
+    return this.tree.rows("prs", range.files).map((row) => {
+      if (!row.file) return this.tree.folder(t, row);
+      const { path, mark } = row.file;
+      return h_flex().id(`pr-file-${row.index}`).h(25).flex_none().pl(this.tree.indent(row.depth ?? 0)).pr(8).gap(7)
+        .items_center().rounded(7).text_size(TEXT.small).tooltip(path).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.review(pr, path, null, cx))
+        .child(div().w(10).flex_none().text_color(mark === "A" ? t.ansi2 : mark === "D" ? t.ansi1 : t.dim).child(mark))
+        .child(div().flex_1().min_w(0).truncate().child(this.tree.enabled ? path.split("/").pop() : path));
+    });
   }
 
   checkRows(pr, t) {
@@ -661,7 +712,8 @@ export default class PullRequests extends View {
 
   thread(thread, t) {
     const open = this.isOpen(thread.id, !thread.isResolved);
-    const where = `${thread.path}${thread.line ? `:${thread.line}` : ""}`;
+    const pr = this.pr, line = thread.line ?? thread.originalLine;
+    const where = `${thread.path}${line ? `:${line}` : ""}`;
     const file = where.split("/").pop();
     const card = this.card(`pr-entry-${thread.id}`, t).child(
       h_flex()
@@ -675,7 +727,11 @@ export default class PullRequests extends View {
         .tooltip(where)
         .on_click((_e, cx) => this.fold(thread.id, !thread.isResolved, cx))
         .child(Icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.accent).child(file))
+        .child(div().id(`pr-thread-file-${thread.id}`).flex_1().min_w(0).truncate().text_color(t.accent)
+          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => {
+            cx.stop_propagation();
+            this.review(pr, thread.path, thread, cx);
+          }).child(file))
         .when(thread.isOutdated, (el) => el.child(div().flex_none().text_color(t.dim).child("Outdated")))
         .child(
           div()
@@ -723,7 +779,7 @@ export default class PullRequests extends View {
   }
 
   actions(thread, t) {
-    const busy = Boolean(this.writing);
+    const busy = Boolean(this.writing || this.loading || this.error);
     const allowed = thread.isResolved ? thread.viewerCanUnresolve : thread.viewerCanResolve;
     const label = thread.isResolved ? "Reopen" : "Resolve";
     return h_flex()
@@ -790,7 +846,7 @@ export default class PullRequests extends View {
           .child(
             this.textButton("pr-reply-send", this.writing === thread.id ? "Sending…" : "Send reply", (cx) => this.sendReply(thread, cx), t, {
               on: true,
-              disabled: busy || !this.editor.value().trim(),
+              disabled: busy || this.loading || Boolean(this.error) || !this.editor.value().trim(),
             }),
           ),
       );

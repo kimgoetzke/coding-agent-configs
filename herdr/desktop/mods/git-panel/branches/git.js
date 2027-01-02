@@ -1,9 +1,9 @@
 // What is in the repository, what GitHub knows about it, and the only commands that change it:
 // removing a clean worktree, deleting a branch, and putting a deleted branch back.
 import { exec } from "herdr";
+import { repositoryOf, localGh } from "../github-local.js";
 
 const PER_QUESTION = 40; // Windows caps a command line at 32,767 characters.
-const PER_DELETE = 50;
 
 export async function git(at, args, { cwd = at.folder, timeout = 30000 } = {}) {
   const result = await exec("git", args, { cwd, on: at.machine, timeout });
@@ -43,28 +43,48 @@ const BRANCH = [
 const BASES = ["refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"];
 
 // Branches and worktrees as they are now. Reads only.
-export async function readLocal(at) {
+export async function readLocal(at, { name, path } = {}) {
+  const heads = name ? `refs/heads/${name}` : "refs/heads";
   const [refs, trees, bases, remotes] = await Promise.all([
-    git(at, ["for-each-ref", "refs/heads", `--format=${BRANCH}`]),
+    git(at, ["for-each-ref", heads, `--format=${BRANCH}`]),
     git(at, ["worktree", "list", "--porcelain"]),
-    git(at, ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/origin/HEAD", ...BASES]),
+    git(at, ["for-each-ref", "--format=%(refname)%09%(symref)", "refs/remotes/*/HEAD", ...BASES]),
     git(at, ["remote", "-v"]),
   ]);
   const known = new Map(lines(bases).map((line) => line.split("\t")));
   const base = known.get("refs/remotes/origin/HEAD") || BASES.find((ref) => known.has(ref)) || null;
+  const protectedNames = new Set(["main", "master"]);
+  for (const [ref, target] of known) {
+    if (!ref.endsWith("/HEAD")) continue;
+    const prefix = ref.slice(0, -"HEAD".length);
+    if (target?.startsWith(prefix)) protectedNames.add(target.slice(prefix.length));
+  }
   const merged = new Set(
-    base ? lines(await git(at, ["for-each-ref", "refs/heads", `--merged=${base}`, "--format=%(refname:lstrip=2)"])) : [],
+    base ? lines(await git(at, ["for-each-ref", heads, `--merged=${base}`, "--format=%(refname:lstrip=2)"])) : [],
   );
+  const repo = repositoryOf(remotes);
+  const sources = new Map(lines(remotes)
+    .filter((line) => line.endsWith("(fetch)"))
+    .map((line) => [line.split(/\s/)[0], repositoryOf(line)]));
+  const origin = sources.has("origin") ? sources.get("origin") : repo;
   const worktrees = parseWorktrees(trees);
-  await Promise.all(worktrees.filter((tree) => !tree.main && !tree.missing).map((tree) => inspect(at, tree)));
+  if (!name) {
+    const check = worktrees.filter((tree) => !tree.main && !tree.missing && (!path || path === tree.path));
+    await Promise.all(check.map((tree) => inspect(at, tree)));
+  }
   return {
     root: worktrees[0].path,
     base: base?.replace(/^refs\/(?:heads|remotes\/origin)\//, "") ?? null,
-    repo: repositoryOf(remotes),
+    repo,
+    protectedNames,
     worktrees,
     branches: lines(refs).map((line) => {
       const [name, oid, time, remote, remoteRef, track, worktree] = line.split("\t");
-      return { name, oid, time: Number(time) * 1000, remote, remoteRef, track, worktree: worktree || null, merged: merged.has(name) };
+      const source = remote && tracksOwn(remoteRef) ? sources.get(remote) : origin;
+      return {
+        name, oid, time: Number(time) * 1000, remote, remoteRef, track, source,
+        protected: protectedNames.has(name), worktree: worktree || null, merged: merged.has(name),
+      };
     }),
   };
 }
@@ -83,70 +103,82 @@ async function inspect(at, tree) {
   }
 }
 
-// The same rule as the PRs panel: where a fork's PRs go first, then origin.
-export function repositoryOf(remotes) {
-  const found = new Map();
-  for (const line of lines(remotes)) {
-    const [, name, url] = /^(\S+)\s+(\S+)\s+\(fetch\)/.exec(line) ?? [];
-    const repo = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(url ?? "")?.[1];
-    if (repo) found.set(name, repo);
-  }
-  return found.get("upstream") ?? found.get("origin") ?? [...found.values()][0] ?? null;
-}
-
 // Each branch's PRs, and where GitHub's own copy of it stands. A squash or rebase merge leaves
 // no trace in Git's history, so only the PR can say that a branch is done with.
-export async function askGitHub(repo, branches) {
-  const [owner, name] = repo.split("/");
+export async function askGitHub(repo, branches, current) {
   const parts = [];
   for (let i = 0; i < branches.length; i += PER_QUESTION) parts.push(branches.slice(i, i + PER_QUESTION));
   const facts = new Map();
-  await Promise.all(
-    parts.map(async (part) => {
-      const variables = part.map((_branch, i) => `$b${i}:String!,$r${i}:String!`).join(",");
-      const fields = part.map(
-        (_branch, i) =>
-          `p${i}:pullRequests(headRefName:$b${i},first:10,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number url state headRefOid}} ` +
-          `r${i}:ref(qualifiedName:$r${i}){target{oid}}`,
-      );
-      const query = `query($owner:String!,$name:String!,${variables}){repository(owner:$owner,name:$name){${fields.join(" ")}}}`;
-      const args = ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`];
-      part.forEach((branch, i) => {
-        // A branch cut from origin/main may track main itself: that says nothing about this branch.
-        const ref = tracksOwn(branch) ? branch.remoteRef : `refs/heads/${branch.name}`;
-        args.push("-f", `b${i}=${ref.replace(/^refs\/heads\//, "")}`, "-f", `r${i}=${ref}`);
-      });
-      const result = await exec("gh", args);
-      let answer = null;
-      try {
-        answer = JSON.parse(result.stdout);
-      } catch {
-        /* Not JSON: stderr says what went wrong. */
+  await Promise.all(parts.map(async (part) => {
+    const data = await page(repo, part);
+    for (const [i, branch] of part.entries()) {
+      // headRefName also matches identically named branches from unrelated forks.
+      const source = branch.source?.toLowerCase();
+      if (!source) continue;
+      const prs = [];
+      let pulls = data[`p${i}`];
+      const seen = new Set();
+      for (;;) {
+        prs.push(...pulls.nodes.filter((pr) => pr.headRepository?.nameWithOwner?.toLowerCase() === source));
+        if (!pulls.pageInfo?.hasNextPage || prs.some((pr) => pr.state === "OPEN")) break;
+        if (!current()) return;
+        const cursor = pulls.pageInfo.endCursor;
+        if (!cursor || seen.has(cursor)) throw new Error("GitHub returned an incomplete PR list");
+        seen.add(cursor);
+        pulls = (await page(repo, [branch], cursor)).p0;
       }
-      const data = answer?.data?.repository;
-      if (result.code !== 0 || !data)
-        throw new Error(answer?.errors?.[0]?.message || (result.stderr ?? "").trim() || "GitHub didn't answer");
-      part.forEach((branch, i) =>
-        facts.set(branch.name, { prs: data[`p${i}`].nodes, remoteOid: data[`r${i}`]?.target?.oid ?? null }),
-      );
-    }),
-  );
+      const remoteOid = source === repo.toLowerCase() ? data[`r${i}`]?.target?.oid ?? null : null;
+      facts.set(branch.name, { prs, remoteOid });
+    }
+  }));
   return facts;
 }
 
-const tracksOwn = (branch) => Boolean(branch.remoteRef) && !/^refs\/heads\/(main|master)$/.test(branch.remoteRef);
+async function page(repo, part, after) {
+  const [owner, name] = repo.split("/");
+  const variables = part.map((_branch, i) => `$b${i}:String!,$r${i}:String!`).join(",");
+  const fields = part.map((_branch, i) =>
+    `p${i}:pullRequests(headRefName:$b${i},first:40,after:$after,orderBy:{field:UPDATED_AT,direction:DESC})` +
+    `{pageInfo{hasNextPage endCursor} nodes{number url state headRefOid headRepository{nameWithOwner}}} ` +
+    `r${i}:ref(qualifiedName:$r${i}){target{oid}}`,
+  );
+  const query = `query($owner:String!,$name:String!,$after:String,${variables}){repository(owner:$owner,name:$name){${fields.join(" ")}}}`;
+  const args = ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`];
+  if (after) args.push("-f", `after=${after}`);
+  part.forEach((branch, i) => {
+    // A branch cut from origin/main may track main itself: that says nothing about this branch.
+    const ref = tracksOwn(branch.remoteRef) ? branch.remoteRef : `refs/heads/${branch.name}`;
+    args.push("-f", `b${i}=${ref.replace(/^refs\/heads\//, "")}`, "-f", `r${i}=${ref}`);
+  });
+  const result = await localGh(args);
+  let answer = null;
+  try {
+    answer = JSON.parse(result.stdout);
+  } catch {
+    /* Not JSON: stderr says what went wrong. */
+  }
+  if (result.code !== 0 || answer?.errors?.length || !answer?.data?.repository)
+    throw new Error(answer?.errors?.[0]?.message || (result.stderr ?? "").trim() || "GitHub didn't answer");
+  return answer.data.repository;
+}
+
+const tracksOwn = (ref) => Boolean(ref) && !/^refs\/heads\/(main|master)$/.test(ref);
 
 // Merged PRs whose last commit isn't the branch's: is the branch only behind it? Git can tell
 // where it has the PR's commit; elsewhere the branch stays one to check.
-export async function markBehind(at, branches, facts) {
+export async function markBehind(at, branches, facts, current) {
   await Promise.all(
     branches.map(async (branch) => {
       const merged = facts.get(branch.name)?.prs.filter((pr) => pr.state === "MERGED") ?? [];
       if (branch.merged || !merged.length || merged.some((pr) => pr.headRefOid === branch.oid)) return;
       for (const pr of merged) {
+        if (!current()) return;
         const args = ["merge-base", "--is-ancestor", branch.oid, pr.headRefOid];
         const result = await exec("git", args, { cwd: at.folder, on: at.machine });
-        if (result.code === 0) pr.contains = branch.oid;
+        if (result.code === 0) {
+          pr.contains = branch.oid;
+          break;
+        }
       }
     }),
   );
@@ -167,7 +199,7 @@ export function verdict(branch, fact, base) {
     : Boolean(branch.remoteRef) && !/gone|ahead/.test(branch.track);
   const say = (group, why, pr = null) => ({ group, why, pr, pushed: pushed || branch.merged });
   if (branch.worktree) return say("use", `Checked out in ${branch.worktree.split("/").pop()}`, open ?? done);
-  if ([base, "main", "master"].includes(branch.name)) return say("use", "Main branch");
+  if (branch.protected || base === branch.name) return say("use", "Main branch");
   if (open) return say("check", "PR open", open);
   if (branch.merged) return say("safe", `In ${base}`, merged);
   if (done) return say("safe", "PR merged", done);
@@ -197,18 +229,8 @@ export function blocked(tree, openIn) {
 // Never forced: Git refuses if anything uncommitted turned up since.
 export const removeWorktree = (at, path) => git(at, ["worktree", "remove", "--", path], { timeout: 300000 });
 
-// -D, since Git's own check can't see squash merges. Callers compare each branch's commit first.
-export async function deleteBranches(at, names) {
-  const problems = [];
-  for (let i = 0; i < names.length; i += PER_DELETE) {
-    try {
-      await git(at, ["branch", "-D", "--", ...names.slice(i, i + PER_DELETE)]);
-    } catch (error) {
-      problems.push(error.message); // Git still deletes the others it was given.
-    }
-  }
-  return problems;
-}
+// Only confirmed cleanup: Git's merge check can't see squash merges. Keep Git's own checkout guard.
+export const deleteBranch = (at, name) => git(at, ["branch", "-D", "--", name]);
 
 export async function restoreBranch(at, { name, oid, remote, remoteRef }) {
   await git(at, ["branch", "--no-track", "--", name, oid]);

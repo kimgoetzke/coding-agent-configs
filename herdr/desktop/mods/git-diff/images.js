@@ -93,7 +93,8 @@ async function thumbnail(file, png, format) {
 export async function load(req, path, side, previous) {
   let file, png;
   try {
-    const r = await sh(["-c", SNAPSHOT, "diff-image", side.spec === null ? "work" : "blob",
+    const script = req.exact ? "export GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1\n" + SNAPSHOT : SNAPSHOT;
+    const r = await sh(["-c", script, "diff-image", side.spec === null ? "work" : "blob",
       side.spec ?? path, previous?.asset ? previous.id : "", String(LIMIT)], { cwd: req.root, on: req.on });
     if (r.code === 3) throw new Error("Image exceeds the 5 MiB preview limit");
     if (r.code === 4) throw new Error("Image changed while reading");
@@ -111,7 +112,7 @@ export async function load(req, path, side, previous) {
     png = appHome() + "/" + asset;
     await writeFile(file, bytes);
     const dimensions = await thumbnail(file, png, ext === "jpg" ? "jpeg" : ext);
-    return { ...side, path, id, asset, ...dimensions };
+    return { ...side, path, id, asset, exact: req.exact, ...dimensions };
   } catch (e) {
     if (png) await remove(png);
     return { ...side, error: String(e?.message ?? e) };

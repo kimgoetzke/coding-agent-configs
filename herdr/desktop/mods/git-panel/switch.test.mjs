@@ -107,7 +107,9 @@ test("the menu's requests switch a real repository, and a branch that moved is l
 
   const { guard, probe } = functionsFrom(source("git-guard"), { exec, sh: (args, o) => exec("sh", args, o) }, ["guard", "probe"]);
   const { perform } = functionsFrom(source("ops"), { exec, guard, probe, READ: git.READ, sh: (args, o) => exec("sh", args, o) }, ["perform"]);
+  const switches = [];
   const { panel, menu, asked } = fixture({
+    setShared: (key, value) => switches.push([key, value.root, value.on]),
     commits: [side, first], oid: first, root, ops: { perform },
     heads: [head("main", first), head("side", side)], remotes: [remote("topic", first)],
   });
@@ -129,5 +131,6 @@ test("the menu's requests switch a real repository, and a branch that moved is l
   run("switch", "-q", "main");
   run("branch", "-f", "side", first);
   assert.match(await choose(side, "Switch to branch"), /not what it was a moment ago/);
+  assert.deepEqual(switches, Array(2).fill(["git-panel.checkout-changed", root, null]));
   assert.equal(run("branch", "--show-current"), "main");
 });

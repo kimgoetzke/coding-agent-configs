@@ -274,7 +274,7 @@ test("the command `focus` gives the panel the keyboard, but not while a dialog o
   class Other { init() {} }
   const field = { on() {}, set_auto_grow() {}, value: () => "", set_value() {} };
   // The panel, its menu and its dialogs are copies of one mod, and share its module.
-  const { GitPanel } = functionsFrom(main, { View: class {}, Menu: Other, Confirm: Other, Failure: class extends Other {}, Naming: Other, BranchPicker: Other, Rows, props: () => own,
+  const { GitPanel } = functionsFrom(main, { View: class {}, Menu: Other, Confirm: Other, Failure: class extends Other {}, Naming: Other, BranchPicker: Other, Rows, props: () => own, shared: () => null,
     checking: () => false, keys: () => [], app: () => null, C: { hasKeyboard: () => false }, git: { parseStatus: () => ({}) }, write: { kept: () => ({}), available: async () => [] },
     localStorage: { getItem: () => null, setItem() {} }, nextCommand: () => new Promise((done) => { arrive = done; }), ScrollHandle: { new: area }, VirtualListScrollHandle: { new: area },
     TextareaState: { new: () => field }, InputState: { new: () => field } }, ["GitPanel"]);

@@ -1,4 +1,4 @@
-// Modified for this fork: shared tree mode, folder navigation and folder staging.
+// Modified for this fork: shared trees, folder staging, PRs and branch management.
 // The Git panel: the history of the repository the focused pane is in, as a graph, with its
 // branches, remotes, tags and stashes, and what is not committed yet. A click on a file shows
 // its diff in the tab's `git-diff` pane, beside the terminals.
@@ -35,6 +35,9 @@ import * as checkout from "./checkout.js";
 import { sections, isFolded } from "./refs.js";
 import { Rows } from "./rows.js";
 import { FileTree } from "./file-tree.js";
+import PullRequests from "./prs/main.js";
+import { location, visible, onScreen, shareChoices, openPull, showPane, branchPending, takeBranchAction, matchesBranchAction } from "./panels.js";
+import BranchesPanel from "./branches/main.js";
 import { layout as lanes, TOP, MID } from "./lanes.js";
 
 const MOD = "git-panel";
@@ -131,59 +134,6 @@ function bindCommit(cx) {
   boundKeys = JSON.stringify(keys());
 }
 
-// A mod pane (the diff, the editor) is in no folder: while one has the focus, the panel goes
-// on showing the repository of the terminal that had it before, in that tab. With nothing
-// held (a reload of the mod empties `held`, and a tab can come back with its mod pane
-// focused) it is the tab's first terminal's, else the space's first terminal's. The space's
-// `folder` is the last resort: it is where the space was made, often another project.
-const held = new Map();
-function location() {
-  const space = spaces().find((s) => s.active), f = focused();
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  if (pane?.mod && held.has(pane.tab)) return held.get(pane.tab);
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const at = { cwd: pane?.cwd || f?.cwd || terminalFolder(space, pane?.tab ?? f?.tab) || space?.folder, on };
-  if (pane && !pane.mod) held.set(pane.tab, at);
-  return at;
-}
-function terminalFolder(space, tab) {
-  const all = panes().filter((p) => p.terminal && p.cwd), tabs = new Set((space?.tabs ?? []).map((t) => t.id));
-  return (all.find((p) => p.tab === tab) ?? all.find((p) => tabs.has(p.tab)))?.cwd ?? null;
-}
-
-// Whether a copy of this mod in the layout is on screen: no block around it hidden, and every
-// stack around it showing its way. A copy in a window can't be told from that one: it is
-// on screen as long as it is open (`shows()`).
-function visible() {
-  const walk = (node, shown) => {
-    if (!node || typeof node !== "object") return null;
-    const here = shown && !node.hidden;
-    if (node.content?.mod === MOD) return here;
-    let found = null;
-    for (const child of node.children ?? []) {
-      const r = walk(child, here && (node.type !== "stack" || node.active === child.id));
-      if (r) return true;
-      if (r === false) found = false;
-    }
-    return found;
-  };
-  return walk(layout(), true) !== false;
-}
-
-// Whether a copy in the layout or in the tab shown hears a command: a block that is not hidden and not
-// behind another child of its stack, or a pane. A stack shows the child that `active` names, or its first
-// visible one when that is hidden. Unlike visible(), a layout without this mod answers no.
-function onScreen() {
-  const shows = (node) => {
-    if (node.hidden) return false;
-    if (node.content?.mod === MOD || (node.floating ?? []).some((child) => shows(child))) return true;
-    const there = (node.children ?? []).filter((child) => !child.hidden), active = there.find((child) => child.id === node.active);
-    return (node.type !== "stack" ? there : active ? [active] : there.slice(0, 1)).some((child) => shows(child));
-  };
-  const root = layout();
-  return Boolean(root && shows(root)) || panes().some((p) => p.mod === MOD && p.tab === focused()?.tab);
-}
-
 // Whether this mod's block in the layout is inside the `sheet`, where Herdr 0.1.19 draws its own
 // Changes bare (`props: { bare: true }`). This one takes no new props: views with the same props
 // share `localStorage`, and the commit drafts are kept there. One walk a draw, from `draw()`.
@@ -191,7 +141,7 @@ function inSheet() {
   const walk = (node, inside) => {
     if (!node || typeof node !== "object") return null;
     const here = inside || node.id === "sheet";
-    if (node.content?.mod === MOD) return here;
+    if (node.content?.mod === MOD && !node.content.props?.panel) return here;
     for (const child of node.children ?? []) {
       const found = walk(child, here);
       if (found !== null) return found;
@@ -215,6 +165,11 @@ export default class GitPanel extends View {
       // The failed run's window stays open beside the panel. It takes the keyboard only as it opens.
       if (Other === Failure) cx.timer.after(500, () => over.delete(this));
       this.other.init(cx);
+      return;
+    }
+    if (p?.panel === "prs" || p?.panel === "branches") {
+      this.secondary = p.panel;
+      this.loadLegacy(cx);
       return;
     }
     // Props { root, on } pin the folder shown, whatever has the focus: for a test window. Read
@@ -244,6 +199,10 @@ export default class GitPanel extends View {
     // Which repository is shown for a folder, when it is not the one the folder is in:
     // { folder's key: top folder }. And who writes commit messages.
     try { this.choice = JSON.parse(localStorage.getItem("choice") ?? "{}") ?? {}; } catch { this.choice = {}; }
+    // The custom Changes slot has exactly { bare: true }. Other props have
+    // independent storage and must not route PR reads or Branches actions.
+    this.shareSelection = p?.bare === true && Object.keys(p).length === 1 && !checking();
+    if (this.shareSelection) shareChoices(this.choice);
     this.writer = localStorage.getItem("writer");
     // The models each writer's program listed last.
     this.models = write.kept(localStorage.getItem("writerModels"));
@@ -303,11 +262,47 @@ export default class GitPanel extends View {
     });
   }
 
+  // localStorage belongs to the mod AND its props. Keep the old store intact.
+  // Re-enter this copy through a timer after the async read: the current host
+  // scope may have changed, and render cannot create text inputs or timers.
+  loadLegacy(cx) {
+    if (checking() || localStorage.getItem("imported-v1")) {
+      this.mountSecondary(cx);
+      return;
+    }
+    const old = this.secondary === "prs" ? "pr-panel" : "branches-panel";
+    const path = `${appHome()}/data/${old}/store.json`;
+    cx.spawn(async (cx) => {
+      try {
+        const store = JSON.parse((await readTextFile(path)) ?? "{}");
+        if (!store || typeof store !== "object" || Array.isArray(store)) throw new Error("Invalid store");
+        cx.timer.after(1, cx => { this.mountSecondary(cx, store); cx.notify(); });
+      } catch {
+        this.importError = `Cannot read ${old} data. Check ${path} and reload.`;
+        cx.notify();
+      }
+    });
+  }
+
+  mountSecondary(cx, store) {
+    const prs = this.secondary === "prs";
+    if (store && !localStorage.getItem("imported-v1")) {
+      for (const key of prs ? ["state", "drafts"] : ["deleted"]) {
+        const value = store[key];
+        if (typeof value === "string" && localStorage.getItem(key) == null) localStorage.setItem(key, value);
+      }
+      localStorage.setItem("imported-v1", "1");
+    }
+    this.child = prs ? new PullRequests() : new BranchesPanel();
+    this.child.init(props(), cx);
+  }
+
   // A menu or a dialog goes. What M opened (`refocus`) gives the keyboard back to the list, a dialog
   // that the menu opened too. Not the menu after a click beside it, when the keyboard is for what was
   // clicked, or after a choice that opened something, when it is for that (`back`, menu.js). With the
   // panel off the screen no copy hears the command, and Herdr shows an error.
   close() {
+    this.child?.close?.();
     over.delete(this);
     if (this.refocus) {
       const back = this.other.back !== false;
@@ -326,10 +321,15 @@ export default class GitPanel extends View {
   // The folder the pane is in, and the repository chosen for it when one was.
   folder() { return JSON.stringify(this.where()); }
 
+  selectedFolder() { return this.choice[this.folder()] ?? this.where().cwd; }
+
   key() { const at = this.folder(); return `${at}|${this.choice[at] ?? ""}`; }
 
   // Something to remember, written at the next draw (see `pin` in init for why not here).
-  remember(name, value) { this.pending[name] = value; }
+  remember(name, value) {
+    this.pending[name] = value;
+    if (name === "choice" && this.shareSelection) shareChoices(this.choice);
+  }
 
   get writing() { return this.writers.get(this.draftKey); }
 
@@ -440,6 +440,7 @@ export default class GitPanel extends View {
   refresh(cx) {
     if (this.loading) { this.again = true; return; }
     const { cwd, on } = this.where(), context = this.key();
+    const request = this.shareSelection && this.shows() ? takeBranchAction(this.selectedFolder(), on) : null;
     if (context !== this.context) {
       this.reset();
       this.context = context;
@@ -453,7 +454,13 @@ export default class GitPanel extends View {
       this.loading = false; this.cost = Date.now() - this.last;
       if (this.again) { this.again = false; this.stale = true; }
       cx.notify();
-      if (this.key() === context) this.watch(cx);
+      if (this.key() === context) {
+        this.watch(cx);
+        if (request && this.root && !this.error) {
+          await this.runBranchAction(request, cx);
+          cx.notify();
+        }
+      }
     });
   }
 
@@ -778,7 +785,12 @@ export default class GitPanel extends View {
     const key = JSON.stringify([r.on ?? null, r.root]);
     const draft = this.drafts.get(key);
     const revision = draft?.revision;
-    const done = await ops.perform(r);
+    const current = r.branchRequest && (() => this.job === r && matchesBranchAction(r.branchRequest) &&
+      this.selectedFolder() === r.branchRequest.folder && this.root === r.root && this.on === r.on);
+    const done = await ops.perform(r, current);
+    if (!done.error && (r.op === "switch" || r.op === "track" || (r.op === "branch" && r.go))) {
+      setShared("git-panel.checkout-changed", { root: r.root, on: r.on ?? null, at: Date.now() });
+    }
     if (!done.error && r.op === "commit") {
       this.writers.delete(key);
       if (draft) {
@@ -842,6 +854,33 @@ export default class GitPanel extends View {
   // The local branch that tracks this remote one: the one of the same name first.
   trackingOf(r) {
     return this.heads.find((h) => h.upstream === r.name && h.name === r.branch) ?? this.heads.find((h) => h.upstream === r.name);
+  }
+
+  async runBranchAction(r, cx) {
+    if (!matchesBranchAction(r) || this.busy || this.on !== r.machine || this.selectedFolder() !== r.folder) {
+      this.say("Checkout changed or busy. Select the branch again.");
+      return;
+    }
+    const head = this.status.oid;
+    if (r.action === "create") {
+      if (!head) return this.say("Commit before creating a branch.");
+      return this.name({ what: "branch", at: head, go: true });
+    }
+    const row = this.heads.find(h => h.name === r.name);
+    if (!row || row.sha !== r.oid) return this.say("Branch changed. Select it again.");
+    const ref = "refs/heads/" + r.name;
+    const at = { root: this.root, on: this.on, tab: r.tab };
+    switch (r.action) {
+      case "open": return this.openCheckout({ ...at, branch: r.name }, cx);
+      case "review": return this.branches({ tab: r.tab, branch: ref });
+      case "compare":
+        if (!head || head === row.sha) return this.say("No other commit to compare with HEAD.");
+        return this.pane(DIFF, { root: this.root, source: { kind: "compare", from: head, to: row.sha } }, r.tab);
+      case "switch":
+        return this.pickBranch({ ...at, branchRequest: r, row: { ...row, remote: false }, expect: {
+          branch: this.status.branch, refs: [["HEAD", head ?? null], [ref, r.oid]],
+        } }, cx);
+    }
   }
 
   async pickBranch(r, cx) {
@@ -1307,20 +1346,7 @@ export default class GitPanel extends View {
   // The pane of `mod` in the focused tab takes what was left for it in shared state, or one
   // is split in beside the focused pane.
   pane(mod, ask, targetTab) {
-    const f = focused(), tab = targetTab ?? f?.tab;
-    if (targetTab && targetTab !== f?.tab) return;
-    if (!tab || !this.root) return;
-    const here = panes().filter((p) => p.tab === tab), there = here.find((p) => p.mod === mod);
-    const beside = here.find((p) => p.pane === f.pane) ?? here[0];
-    if (!there && !beside) return;
-    this.gaveKeys = true;
-    setShared(`${mod}.open`, { tab, on: this.on ?? null, at: Date.now(), ...ask });
-    if (there) {
-      run("pane.focus", { pane: there.pane });
-      // The diff takes the keyboard by itself only when it becomes the focused pane. It is that already
-      // when the keyboard came here from it.
-      if (mod === DIFF) run(`${DIFF}.${TAKES[DIFF]}`);
-    } else run("pane.split", { pane: beside.pane, direction: "right", mod, props: { tab } });
+    if (this.root && showPane(mod, { on: this.on ?? null, ...ask }, targetTab)) this.gaveKeys = true;
   }
 
   // Shows a file's diff: of what is not committed (`group`: "staged" or "unstaged"), of a
@@ -1617,7 +1643,10 @@ export default class GitPanel extends View {
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.ask({ op: "failure", run: { ...pr.failure, url: pr.failure.url || pr.url } }, cx); }))
       .when(Boolean(pr.checks && !pr.failure), (el) => el.id(`ci-pr-${pr.number}`).tooltip(`Checks ${checkWord(pr.checks)}`))
-      .child(div().child(`${this.words.sign}${pr.number}`))
+      .child(div().when(Boolean(pr.url), el => el.id(`pull-${pr.number}`).cursor_pointer().tooltip("Open " + this.words.pull)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); openPull(pr, cx); }))
+        .child(`${this.words.sign}${pr.number}`))
       .when(Boolean(pr.checks), (e) => e.child(div().w(6).h(6).rounded(3).bg(checkColor(t, pr.checks))));
   }
 
@@ -2086,6 +2115,7 @@ export default class GitPanel extends View {
 
   // The failed run's window stays open under other dialogs: Tab goes around in it as in the panel.
   render(cx) {
+    if (this.secondary) return this.child ? this.child.render(cx) : div().p(12).child(this.importError ?? "Loading…");
     const failed = this.other instanceof Failure;
     return C.tabbed(this, cx, failed ? this.other.handle : this.handle, () => this.draw(cx), failed);
   }
@@ -2096,7 +2126,8 @@ export default class GitPanel extends View {
     this.pending = {};
     const shown = this.shows();
     if (keysMoved()) this.after(cx, async (cx) => bindCommit(cx));
-    if (shown && this.key() !== this.context) this.after(cx, async (cx) => { if (this.key() !== this.context) this.refresh(cx); });
+    const needsRead = () => this.key() !== this.context || (this.shareSelection && branchPending(this.selectedFolder(), this.where().on));
+    if (shown && needsRead()) this.after(cx, async (cx) => { if (this.shows() && needsRead()) this.refresh(cx); });
     const index = shown && shared("git-panel.index-changed");
     if (index && index.at !== this.indexChange && index.root === this.root && (index.on ?? null) === this.on) {
       this.indexChange = index.at;

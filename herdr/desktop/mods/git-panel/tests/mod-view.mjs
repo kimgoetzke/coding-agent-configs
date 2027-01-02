@@ -7,7 +7,8 @@ import { runInNewContext } from "node:vm";
 function sourceOf(url) {
   const source = readFileSync(url, "utf8");
   const tree = source.includes('import { FileTree }') ? sourceOf(new URL("./file-tree.js", url)) : "";
-  return tree + source.replace(/^import .*;$/gm, "");
+  const panels = source.includes('from "./panels.js"') ? sourceOf(new URL("./panels.js", url)) : "";
+  return panels + tree + source.replace(/^import .*;$/gm, "");
 }
 
 export function functionsFrom(moduleURL, host, names) {
