@@ -1,10 +1,12 @@
-// The active space's local branches and worktrees, sorted by whether they can go. Ticking marks
-// them; nothing is removed before a second click on a list of what goes.
+// Browse refs and worktrees. Only explicit cleanup mode can select deletions.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
 import { checking, panes, spaces, theme } from "herdr";
 import { panelPlace, panelShown, openPull, branchAction, placeKey } from "../panels.js";
-import { tool } from "../controls.js";
+import { pullBadge } from "../panel-rows.js";
+import { sections, words } from "../refs.js";
+import { forgeOf, repoAt } from "../forge.js";
+import { tool, panelHeader, message, control, filter, heading } from "../controls.js";
 import {
   ago,
   askGitHub,
@@ -13,6 +15,7 @@ import {
   inside,
   markBehind,
   readLocal,
+  readRefs,
   removeWorktree,
   restoreBranch,
   verdict,
@@ -45,11 +48,19 @@ export default class BranchesPanel {
     this.loading = false;
     this.token = 0; // a newer read makes an older one's answer void
     this.read = 0;
+    this.cleanup = false;
     this.ticked = new Set(); // "branch:<name>" or "tree:<path>"
     this.asking = false;
     this.busy = null; // what is being done, in words
     this.result = null; // { text, problems }
     this.open = { use: false };
+    this.views = new Map();
+    this.folded = {};
+    this.all = {};
+    this.scroll = ScrollHandle.new();
+    this.cleanupScroll = ScrollHandle.new();
+    this.find = InputState.new({ placeholder: "Find branch, tag or worktree" });
+    this.find.on("change", (_e, cx) => { this.actionsFor = null; this.all = {}; cx.notify(); });
     this.actionsFor = null;
     if (checking()) return;
     this.look(cx);
@@ -96,6 +107,7 @@ export default class BranchesPanel {
   // Nothing of the previous repository may stay on screen, least of all a tick.
   leave(reason) {
     Object.assign(this, { at: null, local: null, facts: null, reason, warning: null, conflict: null, asking: false, result: null });
+    this.cleanup = false;
     this.ticked.clear();
     this.actionsFor = null;
   }
@@ -108,6 +120,20 @@ export default class BranchesPanel {
     const place = selected && { ...selected };
     const key = placeKey(place);
     if (key !== this.key) this.leave(null);
+    const scope = JSON.stringify([place?.machine, place?.folder]);
+    if (scope !== this.scope) {
+      if (this.scope) this.views.set(this.scope, {
+        query: this.find.value(), folded: this.folded, all: this.all, scroll: this.scroll,
+      });
+      const saved = this.views.get(scope);
+      this.views.delete(scope);
+      if (this.views.size > 20) this.views.delete(this.views.keys().next().value);
+      this.scope = scope;
+      this.find.set_value(saved?.query ?? "");
+      this.folded = saved?.folded ?? {};
+      this.all = saved?.all ?? {};
+      this.scroll = saved?.scroll ?? ScrollHandle.new();
+    }
     this.key = key;
     this.asking = false;
     this.place = place;
@@ -146,7 +172,7 @@ export default class BranchesPanel {
 
   async readAll(place, current, cx) {
     const saved = this.storage.getItem("deleted");
-    const local = await readLocal(place);
+    const [local, refs] = await Promise.all([readLocal(place), readRefs(place)]);
     if (!current()) return;
     if (local.root !== this.at?.folder || place.machine !== this.at?.machine || local.repo !== this.at?.repo) this.leave(null);
     // Recovery belongs to the repository, even when a linked checkout is selected.
@@ -167,6 +193,16 @@ export default class BranchesPanel {
     }
     const previous = this.local;
     this.local = local;
+    this.refs = refs;
+    this.hub = null;
+    if (refs.tags.length || !local.repo) cx.spawn(async cx => {
+      try {
+        const repo = await repoAt(place.folder, place.machine);
+        if (!current() || !repo) return;
+        const data = await forgeOf(repo.forge).read(place.folder, place.machine, repo);
+        if (current()) { this.hub = { ...data, repo }; cx.notify(); }
+      } catch { /* local tags remain available offline */ }
+    });
     this.facts = null;
     this.warning = null;
     this.dropStaleTicks(previous);
@@ -245,8 +281,16 @@ export default class BranchesPanel {
 
   // ── Changing ──────────────────────────────────────────────────────────────
 
-  tick(ids, on, cx) {
+  toggleCleanup() {
     if (this.busy) return;
+    this.cleanup = !this.cleanup;
+    this.actionsFor = null;
+    this.ticked.clear();
+    this.asking = false;
+  }
+
+  tick(ids, on, cx) {
+    if (this.busy || !this.cleanup) return;
     for (const id of ids) {
       if (on) this.ticked.add(id);
       else this.ticked.delete(id);
@@ -470,6 +514,8 @@ export default class BranchesPanel {
       .text_color(t.foreground)
       .text_size(TEXT.body)
       .child(this.header(t))
+      .when(!this.cleanup && Boolean(this.local), el => el.child(div().flex_none().px(8).child(
+        filter(t, this.find, { clear: () => { this.find.set_value(""); this.actionsFor = null; this.all = {}; } }))))
       .when(Boolean(this.error), (el) => el.child(this.message(this.error, t.blocked).id("br-error")))
       .when(Boolean(this.warning), (el) => el.child(this.message(this.warning, t.working).id("br-warning")))
       .when(Boolean(this.conflict), (el) => el.child(this.message(this.conflict, t.blocked)))
@@ -483,79 +529,52 @@ export default class BranchesPanel {
           .gap(1)
           .overflow_y_scrollbar()
           .mode("hover")
+          .track_scroll(this.cleanup ? this.cleanupScroll : this.scroll)
           .children(this.rows(t)),
       )
       .when(this.ticked.size > 0 || Boolean(this.busy), (el) => el.child(this.footer(t)));
   }
 
   message(text, color) {
-    return div().flex_none().px(10).py(4).text_size(TEXT.small).whitespace_normal().text_color(color).child(text);
+    return message(theme(), text).flex_none().whitespace_normal().text_color(color);
   }
 
   button(id, label, onClick, t, { on = false, color = null } = {}) {
     const token = this.token;
-    return div()
-      .id(id)
-      .flex_none()
-      .px(8)
-      .py(3)
-      .rounded(6)
-      .text_size(TEXT.small)
+    return control(t, id, cx => {
+      cx.stop_propagation();
+      if (this.current(token)) onClick(cx);
+    }, { name: label, hover: s => s.bg(t.hover) })
+      .px(8).py(3).rounded(6).text_size(TEXT.small)
       .text_color(color ?? (on ? t.foreground : t.muted))
-      .when(on, (el) => el.bg(t.selected))
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => {
-        cx.stop_propagation();
-        if (this.current(token)) onClick(cx);
-      })
-      .child(label);
+      .when(on, el => el.bg(t.selected)).child(label);
   }
 
   action(t, action, label, tip, branch = null) {
     const token = this.token;
     const name = branch?.name ?? null;
     const oid = branch?.oid ?? null;
-    const id = name ? `br:${action}:${name}` : "br:create";
+    const id = name ? `br:${action}:${branch.key ?? (branch.kind ? branch.kind + ":" + name : name)}` : `br:${action}`;
     return tool(t, id, label, (cx) => {
-      if (this.busy || !this.current(token)) return;
+      if (this.busy || this.cleanup || !this.current(token)) return;
       this.actionsFor = null;
       this.asking = false;
       const { folder, machine } = this.place;
-      branchAction({ action, folder, machine, name, oid }, cx);
+      branchAction({ action, folder, machine, name, oid, ...(branch?.kind ? { kind: branch.kind } : {}) }, cx);
     }, { tip });
   }
 
   header(t) {
-    const square = () => div().size(26).flex_none().flex().items_center().justify_center();
-    return h_flex()
-      .flex_none()
-      .h(42)
-      .pl(14)
-      .pr(8)
-      .gap(8)
-      .items_center()
-      .border_b(1)
-      .border_color(t.border)
-      .child(div().flex_1().min_w(0).truncate().child(this.at ? this.at.folder.split("/").pop() : "Branches"))
-      .when(Boolean(this.local), (el) =>
-        el.child(div().flex_none().text_size(TEXT.small).text_color(t.dim).child(branchCount(this.local.branches.length))),
-      )
-      .when(Boolean(this.local) && !this.busy, (el) => el.child(this.action(t, "create", "New", "Create branch from HEAD")))
-      .child(
-        this.loading || this.busy
-          ? square().child(Icon("spinner", 13).text_color(t.dim).spin(900))
-          : square()
-              .id("br-refresh")
-              .rounded(6)
-              .text_color(t.muted)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .accessibility_label("Refresh")
-              .tooltip("Refresh")
-              .on_click((_e, cx) => this.refresh(cx))
-              .child(Icon("refresh", 14)),
-      );
+    const folder = this.place?.folder;
+    return v_flex().flex_none()
+      .child(panelHeader(t, "br", "Branches", folder?.split("/").pop(), this.pickRepo,
+        cx => this.refresh(cx), this.loading || this.busy))
+      .when(Boolean(this.local), el => el.child(h_flex().h(32).px(10).gap(4).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(branchCount(this.local.branches.length)))
+        .when(!this.busy && !this.cleanup, bar => bar.child(this.action(t, "fetch", "Fetch", "Fetch every remote"))
+          .child(this.action(t, "create", "New", "Create branch from HEAD")))
+        .when(!this.busy, bar => bar.child(tool(t, "br-cleanup", this.cleanup ? "Done" : "Clean up…",
+          () => this.toggleCleanup(), { on: this.cleanup })))));
   }
 
   // What the last change did, and the way back.
@@ -605,6 +624,7 @@ export default class BranchesPanel {
 
   rows(t) {
     if (!this.local) return this.error ? [] : [this.message(this.reason ?? "Loading…", t.dim)];
+    if (!this.cleanup) return this.browse(t);
     const all = this.judged();
     const trees = this.trees();
     const group = (name) => all.filter((b) => b.group === name);
@@ -629,23 +649,9 @@ export default class BranchesPanel {
   section(id, label, items, t, row, { ids = [], empty = "None." }) {
     const open = this.open[id] ?? true;
     const all = ids.length > 0 && ids.every((one) => this.ticked.has(one));
-    const header = h_flex()
-      .id(`br-section-${id}`)
-      .flex_none()
-      .h(32)
-      .px(6)
-      .gap(7)
-      .items_center()
-      .rounded(6)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => {
-        this.open[id] = !open;
-        cx.notify();
-      })
-      .child(Icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
-      .child(div().font_medium().child(label))
-      .child(div().flex_1().text_size(TEXT.small).text_color(t.dim).child(String(items.length)))
+    const header = heading(t, "br-section-" + id, label, items.length, {
+      open, sentence: true, fold: () => { this.open[id] = !open; },
+    })
       .when(ids.length > 0, (el) =>
         el.child(this.button(`br-all-${id}`, all ? "Clear" : `Select ${ids.length} merged`, (cx) => this.tick(ids, !all, cx), t)),
       );
@@ -666,21 +672,11 @@ export default class BranchesPanel {
       .rounded(4)
       .when(id !== null, (el) => el.border_1().border_color(on ? t.accent : t.dim))
       .when(on, (el) => el.child(Icon("check", 11).text_color(t.accent)));
-    return h_flex()
-      .id(key)
-      .flex_none()
-      .px(8)
-      .py(5)
-      .gap(9)
-      .items_center()
-      .rounded(8)
-      .when(on, (el) => el.bg(t.selected))
-      .when(id !== null, (el) =>
-        el
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { if (this.current(token)) this.tick([id], !on, cx); }),
-      )
+    const row = id === null ? h_flex().id(key) : control(t, key, cx => {
+      if (this.current(token)) this.tick([id], !on, cx);
+    }, { name: title, hover: s => s.bg(t.hover) }).justify_start();
+    return row.flex_none().px(8).py(5).gap(9).items_center().rounded(8)
+      .when(on, el => el.bg(t.selected))
       .child(box)
       .child(
         v_flex()
@@ -711,7 +707,7 @@ export default class BranchesPanel {
 
   branchRow(b, t) {
     const risky = b.group === "check" && !b.pushed;
-    const row = this.row(
+    return this.row(
       {
         key: `br-${b.name}`,
         id: b.group === "use" ? null : `branch:${b.name}`,
@@ -723,20 +719,97 @@ export default class BranchesPanel {
       },
       t,
     );
-    if (this.busy) return row;
-    const open = this.actionsFor === b.name;
-    const more = tool(t, `br:actions:${b.name}`, "…", () => {
-      this.actionsFor = open ? null : b.name;
-    }, { tip: `Actions for ${b.name}`, name: `Actions for ${b.name}`, on: open });
-    // Keep the tools outside the clickable cleanup row.
-    return v_flex().flex_none()
-      .child(h_flex().items_center().child(row.flex_1().min_w(0)).child(more))
-      .when(open, (el) => el.child(h_flex().flex_wrap().justify_end()
-        .child(b.worktree
-          ? this.action(t, "open", "Open", `Open ${b.worktree}`, b)
-          : this.action(t, "switch", "Switch", `Switch to ${b.name}`, b))
-        .child(this.action(t, "review", "Review", `Review ${b.name}`, b))
-        .child(this.action(t, "compare", "Compare", `Compare ${b.name} with HEAD`, b))));
+  }
+
+  browse(t) {
+    const query = this.find.value(), terms = words(query);
+    const groups = sections(this.refs, { query, folded: this.folded, all: this.all });
+    const locals = new Map(this.judged().map(b => [b.name, b]));
+    const out = [];
+    const group = (id, label, n, open, title) => {
+      out.push(heading(t, "br-section-" + id, label, n, {
+        title, open, sentence: true, fold: terms.length ? null : () => { this.folded[id] = open; },
+      }));
+    };
+    const trees = this.local.worktrees.filter(tree =>
+      terms.every(word => (tree.path + " " + (tree.branch ?? "")).toLowerCase().includes(word)));
+    if (trees.length) {
+      const open = !!terms.length || !this.folded.trees;
+      group("trees", "Worktrees", trees.length, open);
+      if (open) for (const tree of trees) {
+        const label = tree.path.split("/").pop() + " · " + (tree.branch ?? tree.head?.slice(0, 7) ?? "No commit");
+        out.push(this.refRow(t, { kind: "tree", name: tree.path, oid: tree.head }, label));
+      }
+    }
+    for (const s of groups) {
+      group(s.name, s.kind === "heads" ? "Local branches" : s.label, s.count, s.open, s.title);
+      for (const { item, current } of s.rows) {
+        if (s.kind === "heads") {
+          const b = locals.get(item.name);
+          if (b?.oid === item.sha) out.push(this.refRow(t, b, item.name, current ? "Current" : item.upstream));
+        } else {
+          const kind = s.kind === "tags" ? "tag" : "remote";
+          const release = kind === "tag" && Object.hasOwn(this.hub?.releases ?? {}, item.name) && this.hub.releases[item.name];
+          const detail = release ? release.draft ? "Draft release" : release.pre ? "Pre-release" :
+            release.upcoming ? "Upcoming" : release.latest ? "Latest release" : "Release" : null;
+          out.push(this.refRow(t, { kind, name: item.name, oid: item.sha, release }, item.branch ?? item.name, detail));
+        }
+      }
+      if (s.more) out.push(tool(t, "br-all-" + s.name, "Show all " + s.count, () => { this.all[s.name] = true; }));
+    }
+    return out.length ? out : [this.message("No matching refs or worktrees.", t.dim)];
+  }
+
+  refRow(t, b, label, detail) {
+    const token = this.token, key = (b.kind ? b.kind + ":" : "") + b.name;
+    const row = control(t, "br-" + key, cx => {
+      if (this.busy || this.cleanup || !this.current(token)) return;
+      const { folder, machine } = this.place;
+      branchAction({ action: "show", folder, machine, name: b.name, oid: b.oid, ...(b.kind ? { kind: b.kind } : {}) }, cx);
+    }, { name: "Show " + label + " in History", tip: b.name, hover: s => s.bg(t.hover) })
+      .justify_start().h(26).rounded(6).px(6).gap(6)
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(detail), el => el.child(div().min_w(0).truncate().text_color(t.dim).text_size(11).child(detail)));
+    const line = h_flex().items_center().child(row.flex_1().min_w(0));
+    if (b.kind === "tree") {
+      const branch = this.local.branches.find(h => h.worktree === b.name);
+      if (branch) line.child(this.action(t, "open", "Go to", "Go to " + b.name, { ...branch, key }));
+      return line;
+    }
+    const open = this.actionsFor === key;
+    const more = tool(t, "br:actions:" + key, "…", () => {
+      this.actionsFor = open ? null : key;
+    }, { tip: "Actions for " + label, name: "Actions for " + label, on: open });
+    const gitlab = this.hub?.repo?.forge === "gitlab";
+    const pr = gitlab ? this.hub.prs?.find(p => !p.cross && p.branch === b.name && p.oid === b.oid)
+      : b.pr?.headRefOid === b.oid ? b.pr : null;
+    let badge;
+    if (pr && !b.kind) {
+      badge = pullBadge(t, "br-" + key + "-pr", pr, {
+        sign: gitlab ? "!" : "#", review: true,
+        open: cx => { if (this.current(token)) openPull({ number: pr.number, url: pr.url }, cx); },
+        tip: "Open failed checks",
+        failure: cx => {
+          const url = gitlab ? pr.failure?.url : pr.url + "/checks";
+          if (this.current(token) && /^https?:\/\//i.test(url)) cx.open_url(url);
+        },
+      });
+    }
+    return v_flex().flex_none().child(line.child(more))
+      .when(Boolean(badge), el => el.child(h_flex().pl(8).child(badge)))
+      .when(open, el => el.child(h_flex().flex_wrap().justify_end()
+        .when(b.kind !== "tag", bar => bar.child(b.worktree
+          ? this.action(t, "open", "Go to", "Go to " + b.worktree, b)
+          : this.action(t, "switch", b.kind ? "Switch / track" : "Switch", "Switch to " + b.name, b))
+          .child(this.action(t, "review", "Review", "Review " + b.name, b)))
+        .when(Boolean(b.release), bar => bar.child(tool(t, "br:release:" + b.name, "Release ↗", cx => {
+          const repo = this.hub?.repo;
+          if (!this.current(token) || !repo) return;
+          const url = forgeOf(repo.forge).links.release(repo.url, encodeURIComponent(b.name));
+          if (/^https?:\/\//i.test(url)) cx.open_url(url);
+        })))
+        .child(this.action(t, "compare", "Compare", "Compare with HEAD", b))
+        .child(this.action(t, "menu", "More…", "Open Git menu", b))));
   }
 
   treeRow(tree, t) {

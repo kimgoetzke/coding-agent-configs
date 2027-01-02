@@ -9,7 +9,14 @@ const vm = require("node:vm");
 
 const root = path.join(__dirname, "..", "branches");
 const panels = fs.readFileSync(path.join(root, "../panels.js"), "utf8").replace(/^import .*;$/gm, "").replace(/^export /gm, "");
-const source = `const placeKey = (() => { ${panels}; return placeKey; })();\n` + ["../github-local.js", "git.js", "main.js"]
+const controls = fs.readFileSync(path.join(root, "../controls.js"), "utf8").replace(/^import .*;$/gm, "").replace(/^export /gm, "");
+const moduleText = file => fs.readFileSync(path.join(root, "..", file), "utf8").replace(/^export /gm, "");
+const source = `const { tool, panelHeader, message, control, filter, heading } = (() => { ${controls}; return { tool, panelHeader, message, control, filter, heading }; })();
+const { parseRefs, refArgs } = (() => { ${moduleText("git.js")}; return { parseRefs, refArgs }; })();
+const { sections, words } = (() => { ${moduleText("refs.js")}; return { sections, words }; })();
+const C = { control };
+const { pullBadge } = (() => { ${moduleText("panel-rows.js").replace(/^import .*;$/gm, "")}; return { pullBadge }; })();
+const placeKey = (() => { ${panels}; return placeKey; })();\n` + ["../github-local.js", "git.js", "main.js"]
   .map((file) => fs.readFileSync(path.join(root, file), "utf8"))
   .join("\n")
   .replace(/^import\s+[\s\S]*?;$/gm, "")
@@ -66,8 +73,9 @@ function build() {
 
 function harness(r, { prs = {}, remote = {}, gh, deleted, shown = true, selected, beforeGit } = {}) {
   const stored = deleted ? { deleted } : {}, pending = [], timers = [], calls = [], pulls = [], actions = [];
+  const web = [];
   const cx = {
-    notify() {}, stop_propagation() {}, open_url() {},
+    notify() {}, stop_propagation() {}, open_url(url) { web.push(url); },
     spawn: (fn) => { pending.push(fn(cx)); }, timer: { every: (_ms, fn) => timers.push(fn) },
   };
   function element() {
@@ -87,6 +95,8 @@ function harness(r, { prs = {}, remote = {}, gh, deleted, shown = true, selected
     });
     return proxy;
   }
+  const field = { text: "", value() { return this.text; }, set_value(s) { this.text = s; },
+    on(event, fn) { if (event === "change") this.change = fn; } };
   const live = {
     spaces: [{ id: "s", name: "Main", active: true, folder: r.repo, tabs: [{ id: "tab", active: true }] }],
     panes: [{ tab: "tab", cwd: r.repo, focused: true }],
@@ -100,7 +110,12 @@ function harness(r, { prs = {}, remote = {}, gh, deleted, shown = true, selected
     panelPlace: () => live.selected === undefined ? { folder: live.panes[0].cwd, machine: null, branch: "main" } : live.selected,
     openPull: (pr, from) => { assert.equal(from, cx); pulls.push({ ...pr }); },
     branchAction: (request, from) => { assert.equal(from, cx); actions.push({ ...request }); },
-    tool: (_t, id, label, action) => element().id(id).child(label).on_click((_e, cx) => action(cx)),
+    ScrollHandle: { new: () => ({}) }, window: () => null, InputState: { new: () => field }, Input: { new: element },
+    repoAt: async () => live.forge ?? null, forgeOf: () => ({
+      read: async () => ({ releases: live.releases }),
+      links: { release: (url, tag) => url + "/releases/tag/" + tag },
+    }),
+    Button: { new: element }, props: () => ({}),
     theme: () => new Proxy({}, { get: (_t, key) => String(key) }),
     localStorage: {
       getItem: (k) => stored[k] ?? null, setItem: (k, v) => { stored[k] = String(v); },
@@ -131,7 +146,8 @@ function harness(r, { prs = {}, remote = {}, gh, deleted, shown = true, selected
   const mod = new context.Mod();
   mod.init({}, cx);
   return {
-    mod, cx, live, calls, stored, context, pulls, actions,
+    mod, cx, live, calls, stored, context, pulls, actions, web,
+    search(s) { field.set_value(s); field.change({}, cx); },
     tick: () => timers.forEach((fn) => fn(cx)),
     flush: async () => { while (pending.length) await Promise.all(pending.splice(0)); },
   };
@@ -148,6 +164,97 @@ const PR = (number, state, headRefOid, nameWithOwner = "o/r") => ({
 });
 const groups = (h) => Object.fromEntries(Array.from(h.mod.judged(), (b) => [b.name, b.group]));
 
+test("checkout changes restore branch filter and folds, never cleanup", async () => {
+  const r = repository(), other = repository(), h = harness(r);
+  await h.flush();
+  click(h, "br-section-trees");
+  h.search("local");
+  click(h, "br-cleanup");
+  click(h, "br-local");
+  h.live.selected = { folder: other.repo, machine: null, branch: "main" };
+  h.tick();
+  await h.flush();
+  assert.ok(find(h.mod.render(), "br-in-main"));
+  h.live.selected = undefined;
+  h.tick();
+  await h.flush();
+  assert.equal(find(h.mod.render(), "br-in-main"), undefined);
+  assert.equal(find(h.mod.render(), "br-footer"), undefined);
+  click(h, "filter-clear");
+  assert.equal(find(h.mod.render(), "br-tree:" + r.repo), undefined);
+});
+
+test("branch indicators identify draft, review and failed checks only for the matching tip", async () => {
+  const r = repository();
+  const pr = { ...PR(77, "OPEN", r.oid("local")), isDraft: true, reviewDecision: "CHANGES_REQUESTED",
+    commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } };
+  const h = harness(r, { prs: { local: [pr], squashed: [{ ...pr, number: 78 }] } });
+  await h.flush();
+  const panel = h.mod.render();
+  assert.match(text(panel), /Draft.*#77.*Changes requested/);
+  assert.doesNotMatch(text(panel), /#78/);
+  click(h, "br-local-pr");
+  assert.equal(h.pulls.length, 1);
+  click(h, "ci-br-local-pr");
+  assert.equal(h.pulls.length, 1);
+  assert.deepEqual(h.web, ["https://github.com/o/r/pull/77/checks"]);
+});
+
+test("a release opens directly from its tag before Changes has loaded", async () => {
+  const r = repository();
+  git(r.repo, "tag", "version/2");
+  const h = harness(r);
+  h.live.forge = { url: "https://github.com/o/r" };
+  h.live.releases = { "version/2": { latest:true } };
+  await h.flush();
+  assert.match(text(h.mod.render()), /Latest release/);
+  click(h, "br:actions:tag:version/2");
+  click(h, "br:release:version/2");
+  assert.deepEqual(h.web, ["https://github.com/o/r/releases/tag/version%2F2"]);
+  assert.deepEqual(h.actions, []);
+});
+
+test("search finds remote tips and tags even in collapsed groups", async () => {
+  const r = repository();
+  git(r.repo, "update-ref", "refs/remotes/origin/feature", r.oid("local"));
+  git(r.repo, "tag", "v-feature", "squashed");
+  const h = harness(r);
+  await h.flush();
+  assert.ok(find(h.mod.render(), "br-section-remote:origin"));
+  assert.equal(find(h.mod.render(), "br-remote:origin/feature"), undefined);
+  h.search("FEATURE");
+  assert.equal(find(h.mod.render(), "br-local"), undefined);
+  click(h, "br-remote:origin/feature");
+  click(h, "br-tag:v-feature");
+  assert.deepEqual(h.actions.map(a => [a.action, a.kind, a.oid]), [
+    ["show", "remote", r.oid("local")], ["show", "tag", r.oid("squashed")],
+  ]);
+  click(h, "filter-clear");
+  assert.ok(find(h.mod.render(), "br-local"));
+  assert.equal(find(h.mod.render(), "br-remote:origin/feature"), undefined);
+});
+
+test("browsing reveals a tip without switching; leaving cleanup cancels confirmation", async () => {
+  const r = repository(), h = harness(r);
+  await h.flush();
+  const before = git(r.repo, "show-ref");
+  assert.equal(find(h.mod.render(), "br-all-safe"), undefined);
+  click(h, "br-local");
+  assert.deepEqual(h.actions, [{ folder: r.repo, machine: null, action: "show", name: "local", oid: r.oid("local") }]);
+  assert.equal(find(h.mod.render(), "br-footer"), undefined);
+  click(h, "br-cleanup");
+  click(h, "br-in-main");
+  click(h, "br-delete");
+  const confirm = find(h.mod.render(), "br-confirm").handlers.click;
+  click(h, "br-cleanup");
+  confirm({}, h.cx);
+  await h.flush();
+  click(h, "br-cleanup");
+  assert.equal(find(h.mod.render(), "br-footer"), undefined);
+  assert.equal(git(r.repo, "branch", "--show-current"), "main");
+  assert.equal(git(r.repo, "show-ref"), before);
+});
+
 test("reads the selected checkout only when visible and opens its PR in Git Panel", async () => {
   const r = repository(), other = repository();
   git(other.repo, "branch", "picked");
@@ -158,6 +265,8 @@ test("reads the selected checkout only when visible and opens its PR in Git Pane
   h.live.shown = true;
   h.tick();
   await h.flush();
+  assert.match(text(h.mod.render()), /Branches/);
+  assert.ok(text(h.mod.render()).includes(path.basename(other.repo)));
   click(h, "br-picked-pr");
   assert.deepEqual(h.pulls, [{ number: 17, url: "https://github.com/o/r/pull/17" }]);
   assert.equal(find(h.mod.render(), "br-footer"), undefined);
@@ -176,7 +285,6 @@ test("a switch in a selected checkout updates Open and Switch even if the panel 
   h.live.shared = { "git-panel.checkout-changed": { root:r.repo, on:null, at:Date.now() } };
   h.tick();
   await h.flush();
-  click(h, "br-section-use");
   click(h, "br:actions:local");
   assert.ok(find(h.mod.render(), "br:open:local"));
 });
@@ -194,7 +302,6 @@ test("actions target the selected linked checkout, with exact row tips and no cl
     click(h, "br:actions:team/next");
     click(h, `br:${action}:team/next`);
   }
-  click(h, "br-section-use");
   click(h, "br:actions:main");
   assert.equal(find(h.mod.render(), "br:switch:main"), undefined);
   click(h, "br:open:main");
@@ -216,9 +323,10 @@ test("sorts by proof of merging, and selecting the merged ones takes no others",
   const h = harness(r, { prs: { squashed: [PR(1, "MERGED", r.oid("squashed"))] } });
   await h.flush();
   assert.deepEqual(groups(h), { main: "use", "in-main": "safe", squashed: "safe", local: "check" });
+  click(h, "br-cleanup");
   click(h, "br-all-safe");
   assert.deepEqual([...h.mod.ticked].sort(), ["branch:in-main", "branch:squashed"]);
-  const writes = h.calls.filter((c) => /^(branch|config|push|fetch|worktree (?!list))/.test(c));
+  const writes = h.calls.filter((c) => /^(branch(?! --show-current$)|config|push|fetch|worktree (?!list))/.test(c));
   assert.deepEqual(writes, [], "reading and ticking change nothing");
 });
 
@@ -244,6 +352,7 @@ test("same-named fork PRs cannot mark a different branch merged or replace its P
   assert.equal(find(h.mod.render(), "br-local-pr"), undefined);
   click(h, "br-squashed-pr");
   assert.equal(h.pulls[0].number, 9);
+  click(h, "br-cleanup");
   click(h, "br-all-safe");
   click(h, "br-delete");
   click(h, "br-confirm");
@@ -269,6 +378,7 @@ test("checks later PR pages for open work, but stops when Branches is hidden", a
   };
   const h = harness(r, { gh });
   await h.flush();
+  click(h, "br-cleanup");
   assert.match(text(find(h.mod.render(), "br-squashed")), /PR open.*#3/);
   const count = h.calls.length;
   hide = true;
@@ -315,6 +425,7 @@ test("deletes only after a second click, and restores commit and upstream, also 
   const tip = r.oid("squashed");
   const h = harness(r, { prs: { squashed: [PR(1, "MERGED", tip)] } });
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-safe");
   click(h, "br-delete");
   await h.flush();
@@ -338,6 +449,7 @@ test("recovery is private to the machine and repository, even if the folder is r
   const r = repository(), other = repository();
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   click(h, "br-confirm");
@@ -377,11 +489,13 @@ test("warns when a branch may be the only copy", async () => {
   const r = repository();
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-local");
   click(h, "br-delete");
   assert.match(text(find(h.mod.render(), "br-only-copy")), /local/);
   const pushed = harness(r, { remote: { local: r.oid("local") } });
   await pushed.flush();
+  click(pushed, "br-cleanup");
   click(pushed, "br-local");
   click(pushed, "br-delete");
   assert.equal(find(pushed.mod.render(), "br-only-copy"), undefined);
@@ -391,6 +505,7 @@ test("refresh never transfers a cleanup tick to a new tip, or a confirmation to 
   const r = repository();
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   const confirm = find(h.mod.render(), "br-confirm").handlers.click;
@@ -409,6 +524,7 @@ test("a changed selection cancels cleanup before the next tick or during the fin
   let change = false;
   const h = harness(r, { beforeGit: (_args, live) => { if (change) live.selected = selected; } });
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   const confirm = find(h.mod.render(), "br-confirm").handlers.click;
@@ -419,6 +535,7 @@ test("a changed selection cancels cleanup before the next tick or during the fin
   h.tick();
   await h.flush();
   assert.equal(find(h.mod.render(), "br-footer"), undefined);
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   confirm({}, h.cx);
@@ -427,6 +544,7 @@ test("a changed selection cancels cleanup before the next tick or during the fin
   h.live.selected = undefined;
   h.tick();
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   change = true;
@@ -441,6 +559,7 @@ test("keeps a branch that moved or was checked out since the list was read, and 
   const r = repository();
   const h = harness(r, { prs: { squashed: [PR(1, "MERGED", r.oid("squashed"))] } });
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-safe");
   click(h, "br-local");
   click(h, "br-delete");
@@ -461,6 +580,7 @@ test("does not delete a previously merged branch when its base moves away", asyn
   git(r.repo, "update-ref", "refs/remotes/origin/main", "local");
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-safe");
   click(h, "br-delete");
   git(r.repo, "update-ref", "refs/remotes/origin/main", "main");
@@ -476,6 +596,7 @@ test("a newly protected default branch survives confirmation, including its link
   git(r.repo, "worktree", "add", "-q", "-b", "stable", tree, "main");
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-trees");
   click(h, "br-all-safe");
   click(h, "br-delete");
@@ -501,6 +622,7 @@ test("another Branches copy cannot overwrite recovery during deletion or after a
   third.mod.init({}, h.cx);
   await h.flush();
   const remove = (view, name) => {
+    click(view, "br-cleanup");
     click(view, "br-" + name);
     click(view, "br-delete");
     click(view, "br-confirm");
@@ -525,6 +647,7 @@ test("leaving Branches during a failed deletion preserves the last successful un
     if (args.includes("-D") && args.includes("local")) live.shown = false;
   } });
   await h.flush();
+  click(h, "br-cleanup");
   const remove = async name => {
     click(h, "br-" + name);
     click(h, "br-delete");
@@ -548,6 +671,7 @@ test("leaving Branches during a failed deletion preserves the last successful un
 test("a restart reconciles an interrupted cleanup before offering undo", async () => {
   const r = repository(), h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   const remove = async name => {
     click(h, "br-" + name);
     click(h, "br-delete");
@@ -575,6 +699,7 @@ test("closing a copy during recovery flush does not lock out its replacement", a
   const r = repository(), h = harness(r);
   await h.flush();
   const remove = (view, name) => {
+    click(view, "br-cleanup");
     click(view, "br-" + name);
     click(view, "br-delete");
     click(view, "br-confirm");
@@ -599,6 +724,7 @@ test("recreating a branch at a different tip cannot discard interrupted recovery
   const oid = r.oid("local");
   let provisional;
   h.context.localStorage.flush = async () => { provisional = h.stored.deleted; };
+  click(h, "br-cleanup");
   click(h, "br-local");
   click(h, "br-delete");
   click(h, "br-confirm");
@@ -621,6 +747,7 @@ test("requires durable recovery before deleting and checks the tip after storage
   const r = repository();
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   for (const flush of [
     async () => { throw new Error("disk full"); },
     async () => { git(r.repo, "branch", "-f", "in-main", "local"); },
@@ -649,6 +776,7 @@ test("after worktree removal, rechecks tips and saves only actual deletions for 
     if (args[0] === "branch" && args.includes("-D")) saved.push(JSON.parse(stored.deleted).branches);
   } });
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-trees");
   click(h, "br-all-safe");
   click(h, "br-squashed");
@@ -684,6 +812,7 @@ test("removes a clean worktree but not one with changes, a lock or an open termi
   await h.flush();
   const state = Object.fromEntries(Array.from(h.mod.trees(), (tree) => [tree.branch, tree.blocked]));
   assert.deepEqual(state, { clean: null, dirty: "1 uncommitted file", locked: "Locked", busy: "Open in Agent" });
+  click(h, "br-cleanup");
   click(h, "br-all-trees");
   assert.equal(h.mod.ticked.size, 1);
   click(h, "br-delete");
@@ -704,6 +833,7 @@ test("reports newly opened, locked or switched worktrees and keeps the selected 
   });
   const h = harness(r, { selected: { folder: selected, machine: null, branch: "selected" } });
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-trees");
   click(h, "br-delete");
   git(r.repo, "worktree", "lock", locked);
@@ -724,6 +854,7 @@ test("a worktree changed after it was ticked stays", async () => {
   git(r.repo, "worktree", "add", "-q", "-b", "tree", dir, "main");
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-all-trees");
   click(h, "br-delete");
   fs.writeFileSync(path.join(dir, "new"), "x");
@@ -742,6 +873,7 @@ test("points out commits only a detached worktree has, and clears a worktree who
   fs.rmSync(missing, { recursive: true });
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   h.mod.tick(Array.from(h.mod.trees(), (tree) => `tree:${tree.path}`), true, h.cx);
   click(h, "br-delete");
   assert.match(text(find(h.mod.render(), "br-only-copy")), /loose/);
@@ -763,6 +895,7 @@ test("another repository clears the ticks, and a plain folder says so", async ()
   const r = repository(), other = repository();
   const h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   h.live.panes[0].cwd = other.repo;
   h.tick();
@@ -784,6 +917,7 @@ test("paths compare by whole folder names, ignoring letter case on Windows drive
 test("a second slot rendering during cleanup cannot take the branch recovery record", async () => {
   const r = repository(), h = harness(r);
   await h.flush();
+  click(h, "br-cleanup");
   click(h, "br-in-main");
   click(h, "br-delete");
   click(h, "br-confirm");

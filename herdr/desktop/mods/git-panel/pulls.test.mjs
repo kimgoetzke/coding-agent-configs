@@ -138,7 +138,7 @@ function canvas() {
     return el;
   };
   const host = { div: element, h_flex: element, v_flex: element, svg: element, settings: () => ({}), theme: () => colors,
-    Scrollbar: { vertical: element }, Editor: { new: element }, C: new Proxy({}, { get: () => element }), git, forgeOf: () => github };
+    Scrollbar: { vertical: element }, Editor: { new: element }, C: new Proxy({}, { get: (_, k) => k === "control" ? (_t, id, click) => element().id(id).on_click(click) : element }), git, forgeOf: () => github };
   return { drawn, colors, host, dots: () => drawn.filter((n) => ["working", "blocked", "ansi1", "ansi2", "ansi4"].includes(n.bg)) };
 }
 const github = functionsFrom(new URL("./hub.js", import.meta.url), {}, ["WORDS"]);
@@ -167,6 +167,19 @@ test("the run in a commit's details has the same color, and its state beside the
     assert.deepEqual(dots().map((d) => d.bg), [color]);
     assert.ok(drawn.some((n) => n.text === word), word);
     assert.equal(drawn.find((n) => n.id === "git-run").tooltip, start + (state === "fail" ? "Show failed step…" : `${word} · Open workflow run`));
+  }
+});
+
+test("repeated pull links and failure targets are scoped to their own rows", () => {
+  const { host, colors, drawn } = canvas();
+  const panel = view(main, host);
+  const pr = { number: 7, draft: true, checks: "fail", failure: { id:"3" }, url:"https://github.com/o/r/pull/7" };
+  panel.pr(colors, pr, "head-main");
+  panel.pr(colors, pr, "head-tracking");
+  assert.ok(drawn.some(n => n.text === "Draft #7"));
+  for (const id of ["head-main", "head-tracking"]) {
+    assert.ok(drawn.some(n => n.id === id));
+    assert.ok(drawn.some(n => n.id === "ci-" + id));
   }
 });
 

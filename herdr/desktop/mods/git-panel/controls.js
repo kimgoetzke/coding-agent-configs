@@ -482,6 +482,17 @@ export const esc = (t, action) =>
 export const badge = (t, count) =>
   div().flex_none().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(String(count));
 
+// Keep repository identity visible when the second row changes (filters, Back, branch tools).
+export function panelHeader(t, id, title, repo, pick, refresh, busy) {
+  return h_flex().id(id + "-head").flex_none().h(34).pl(14).pr(8).gap(4).items_center()
+    .child(div().flex_none().font_medium().child(title))
+    .child(div().flex_1())
+    .when(Boolean(repo), el => el.child(pick
+      ? dropdown(t, id + "-repo", repo, pick, { tip: repo + " — choose repository" })
+      : div().flex_shrink(1).min_w(0).truncate().tooltip(repo).text_color(t.dim).child(repo)))
+    .child(icon(t, id + "-refresh", "mods/git-panel/refresh.svg", "Refresh", refresh, { spin: !!busy, still: !!busy }));
+}
+
 // The heading of a section in a side panel or a pane: "STAGED 1". What the caller adds comes at
 // the right end. `o.fold(cx)` with `o.open`: a click folds the section. `o.title`: a name that
 // belongs to the label and keeps its letters, such as a Git remote's.
@@ -490,7 +501,7 @@ export function heading(t, id, label, count, o = {}) {
   const el = o.fold ? control(t, id, o.fold, { ...o, name: said, hover: (s) => s.text_color(t.foreground) }).justify_start() : h_flex().id(id).items_center();
   el.w_full().h(26).flex_none().px(o.fold ? 7 : 8).gap(6).rounded(6).text_size(11).text_color(t.muted);
   if (o.fold) el.child(chevron(t, o.open));
-  el.child(div().min_w(0).truncate().font_medium().child(label.toUpperCase()));
+  el.child(div().min_w(0).truncate().font_medium().child(o.sentence ? label : label.toUpperCase()));
   if (o.title) el.child(div().min_w(0).truncate().child(o.title));
   if (count != null) el.child(div().flex_none().text_color(t.dim).child(String(count)));
   return el.child(div().flex_1());

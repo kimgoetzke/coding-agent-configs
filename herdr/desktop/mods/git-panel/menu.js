@@ -29,6 +29,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, openOverlay, theme } from "herdr";
+import { selectRepo } from "./panels.js";
 import * as ops from "./ops.js";
 import { forgeOf } from "./forge.js";
 
@@ -129,7 +130,7 @@ function rows(m) {
     out.push(copy("Copy name", m.name));
     if (m.pr) out.push(web(`Open ${WORDS.pull} ${WORDS.sign}${m.pr.number}`, m.pr.url, true));
     if (m.pr?.failure?.id) out.push({ label: `Show ${WORDS.step}…`, icon: "graph", away: true, act: ask({ op: "failure", run: m.pr.failure }) });
-    if (!current) out.push({
+    if (!current && !m.managed) out.push({
       label: "Delete branch…", icon: "trash", rule: true, away: true,
       act: confirm({
         title: `Delete the branch “${m.name}”?`,
@@ -140,9 +141,9 @@ function rows(m) {
     });
   } else if (m.kind === "remote") {
     out.push({ section: m.name });
-    out.push(m.local
-      ? { label: `Switch to “${m.short}”`, icon: "check", act: ask({ op: "switch", branch: m.short }) }
-      : { label: `Switch to it as “${m.short}”`, icon: "check", act: ask({ op: "track", name: m.name }) });
+    const ref = "refs/remotes/" + m.name;
+    out.push({ label: "Switch or track…", icon: "check", act: ask({ op: "pick-branch",
+      row: { name: m.name, branch: m.short, remote: true, ref }, expect: { ...here, refs: [[ref, m.sha]] } }) });
     out.push(inGraph(true), review("refs/remotes/" + m.name));
     out.push(copy("Copy name", m.name));
     // A fork's branch is in the fork, also when the marks come from its project.
@@ -218,7 +219,7 @@ function rows(m) {
     });
   } else if (m.kind === "repos") {
     const name = (dir) => dir.slice(dir.lastIndexOf("/") + 1);
-    const row = (r, label) => ({ label, icon: "folder", chosen: r.root === m.root, state: m.states?.[r.root], act: ask({ op: "repo", to: r.root }) });
+    const row = (r, label) => ({ label, icon: "folder", chosen: r.root === m.root, state: m.states?.[r.root], act: m.target ? () => selectRepo(m.target, r) : ask({ op: "repo", to: r.root }) });
     const outside = m.repos.filter((r) => r.kind === "around"), here = m.repos.filter((r) => r.kind === "here"), inside = m.repos.filter((r) => r.kind === "inside");
     if (outside.length) out.push({ section: "Around this one" }, ...outside.map((r) => row(r, name(r.root))));
     if (here.length) out.push({ section: "The pane's own", rule: out.length > 0 }, ...here.map((r) => row(r, name(r.root))));

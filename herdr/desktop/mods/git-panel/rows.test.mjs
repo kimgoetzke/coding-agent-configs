@@ -161,8 +161,10 @@ function canvas() {
   const C = new Proxy({}, { get: (_, kind) => (...args) => {
     if (kind === "listStop") { stops.push(args[0]); return args[0]; }
     const el = element();
+    if (kind === "panelHeader" && args[4]) el.id(args[1] + "-repo").on_click(args[4]);
     if (kind === "heading") el.id(args[1]).on_click(args[4]?.fold);
-    if (kind === "button") el.id(args[1]).label(args[2]).on_click(args[3]);
+    if (kind === "control") el.id(args[1]).on_click(args[2]);
+    if (["button", "tool"].includes(kind)) el.id(args[1]).label(args[2]).on_click(args[3]);
     if (kind === "choices") args[2].forEach(([value]) => element().id(args[1] + "-" + value).on_click(cx => args[4](value, cx)));
     if (kind === "icon") el.id(args[1]).on_click(args[4]);
     return el;
@@ -187,6 +189,83 @@ function panel(host = {}, more = {}) {
   p.load = (commit) => loaded.push(commit);
   return { p, cx: { ...cx, stop_propagation() {} }, ran, loaded, upper, files, ...kit };
 }
+
+test("Changes opens the same repository menu even with one checkout", () => {
+  const opened = [];
+  const { p, colors, drawn, cx } = panel({
+    spaces: () => [], openOverlay: data => opened.push(data), any: () => true, height: () => 80,
+  }, { pin:{cwd:"/repo", on:null}, surveys:new Map() });
+  p.surveys.set(p.folder(), { base:"/repo", repos:[{kind:"here", root:"/repo"}] });
+  p.head(colors);
+  drawn.get("git-repo").on_click(cx);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].props.menu.repos[0].root, "/repo");
+});
+
+test("History folds stay with the checkout when changing folders and returning", async () => {
+  let folder = "/one";
+  const { cx, settle } = events();
+  const { p, drawn } = panel({
+    checking: () => true, keys: () => [], props: () => ({bare:true}), layout: () => null,
+    spaces: () => [{ active:true, folder }], localStorage: { setItem() {} },
+    ops: { waiting: () => false, probe: async root => ({ root }) },
+    exec: async () => ({ code:0, stdout:"" }), lanes: () => ({ rows:[], width:1 }),
+    ScrollHandle: { new: area }, VirtualListScrollHandle: { new: area },
+  }, { shows: () => false, watchKeys(){}, surveys:new Map(), input:{ value: () => "" },
+    choice:{}, find:{value: () => ""}, watch(){}, split:null });
+  const visit = async path => {
+    folder = path;
+    p.refresh(cx);
+    await settle();
+    drawn.clear();
+    p.draw(cx);
+    assert.equal(p.root, path);
+  };
+  await visit("/one");
+  drawn.get("git-history").on_click(cx);
+  await visit("/two");
+  assert.ok(drawn.has("git-split"));
+  await visit("/one");
+  assert.ok(!drawn.has("git-split"));
+  assert.ok(drawn.has("git-work"));
+});
+
+test("folded History keeps staging available and Stashes opens an exact read-only diff", () => {
+  const stash = { sha: sha(7), subject: "On main: draft", ref: "stash@{0}" };
+  const { p, cx, drawn, files } = panel({
+    checking: () => true, keys: () => [], props: () => ({bare:true}), ops: { waiting: () => false },
+    localStorage: { setItem() {} }, spaces: () => [], layout: () => null,
+  }, { stashes:[stash], shows:() => false, watchKeys(){}, split:null, surveys:new Map(), input:{}, rows:[], pills:new Map() });
+  const draw = () => { drawn.clear(); p.draw(cx); };
+  draw();
+  assert.ok(drawn.has("git-graph"));
+  drawn.get("git-history").on_click(cx);
+  draw();
+  assert.ok(!drawn.has("git-graph"));
+  assert.ok(drawn.has("git-work"));
+  const actions = [];
+  p.ask = req => actions.push(req);
+  files.on = true;
+  draw();
+  p.lists.work.key(key("space"), cx);
+  assert.equal(actions[0].op, "unstage");
+  drawn.get("git-stashes").on_click(cx);
+  draw();
+  drawn.get("git-stash-" + stash.sha).on_click(cx);
+  draw();
+  assert.ok(!drawn.has("git-graph"));
+  assert.ok(drawn.has("git-stash-pop"));
+  p.pane = (mod, req) => actions.push([mod, req.source.kind, req.source.sha]);
+  p.show("draft.txt");
+  assert.deepEqual(actions[1], ["git-diff", "stash", stash.sha]);
+  drawn.get("git-stash-close").on_click(cx);
+  draw();
+  assert.ok(drawn.has("git-work"));
+  p.go(sha(2), true);
+  draw();
+  assert.ok(drawn.has("git-graph"));
+  assert.ok(drawn.has("git-stash-" + stash.sha));
+});
 
 test("IDE footer opens the panel checkout in Graph and Refs, and disappears when unavailable", () => {
   const entries = [], opened = [];

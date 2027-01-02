@@ -2,9 +2,10 @@
 // checks and everything said on it. Two things write to GitHub, each on a click only:
 // replying to a code thread, and resolving or reopening one.
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex, Textarea, TextareaState, TextView } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, Textarea, TextareaState, TextView } from "gpui-base";
 import { appHome, checking, readTextFile, settings, shared, spaces, theme } from "herdr";
 import * as C from "../controls.js";
+import { fileRow, pullBadge, reviewStatus } from "../panel-rows.js";
 import { FileTree } from "../file-tree.js";
 import { checkoutGit, comparison } from "./review.js";
 import { openReview, panelPlace, panelShown, placeKey } from "../panels.js";
@@ -45,6 +46,9 @@ export default class PullRequests {
     this.storage = localStorage;
     this.state = STATES[this.storage.getItem("state")] ? this.storage.getItem("state") : "open";
     this.tree = new FileTree();
+    this.views = new Map();
+    this.defaultState = this.state;
+    this.listScroll = ScrollHandle.new();
     this.key = null;
     this.repo = null;
     this.branch = null;
@@ -86,14 +90,42 @@ export default class PullRequests {
     if (!ask || ask.at === this.asked || Date.now() - ask.at > ASK_MS || this.writing || !panelShown("prs")) return;
     if (activeSpace()?.id !== ask.space || !Number.isSafeInteger(ask.number) || ask.number < 1 || !/^[\w.-]+\/[\w.-]+$/.test(ask.repo)) return;
     this.asked = ask.at;
+    this.restoreList();
     this.key = targetKey();
     this.turnTo(ask.number, ask.repo);
     this.refresh(cx);
   }
 
+  // Never cache GitHub answers or pending actions with navigation state.
+  position(key) {
+    const saved = this.views.get(key) ?? { scroll: ScrollHandle.new() };
+    this.views.delete(key);
+    this.views.set(key, saved);
+    if (this.views.size > 40) this.views.delete(this.views.keys().next().value);
+    return saved;
+  }
+
+  restoreList() {
+    const place = panelPlace();
+    this.scope = JSON.stringify([place?.machine, place?.folder]);
+    const list = this.position(this.scope);
+    this.state = list.state ?? this.defaultState;
+    this.listScroll = list.scroll;
+  }
+
+  restoreDetail(repo, number) {
+    const saved = this.position(JSON.stringify([this.scope, repo, number]));
+    this.detailScroll = saved.scroll;
+    this.tree = saved.tree ??= new FileTree();
+    this.open = saved.open ??= {};
+    this.unresolvedOnly = saved.unresolvedOnly ?? false;
+    this.detailState = saved;
+  }
+
   // Shows this PR, as loading until it's read.
   turnTo(number, repo = null) {
-    Object.assign(this, { opening: number, openRepo: repo, pr: null, error: null, open: {}, replyTo: null, note: null });
+    Object.assign(this, { opening: number, openRepo: repo, pr: null, error: null, replyTo: null, note: null });
+    this.restoreDetail(repo ?? this.repo, number);
   }
 
   saveDraft(thread, text) {
@@ -110,8 +142,10 @@ export default class PullRequests {
     const key = targetKey();
     if (key !== this.key) {
       this.key = key;
+      this.restoreList();
       // Explicit links can target another fork, but only in the original context.
       if (!this.opening || this.openRepo) this.leave(null);
+      else this.restoreDetail(this.repo, this.opening);
       this.list = this.pr = null;
       this.refresh(cx);
     } else if (!this.loading && Date.now() - this.read > REFRESH_MS) this.refresh(cx);
@@ -195,6 +229,7 @@ export default class PullRequests {
   pick(state, cx) {
     if (!this.current() || !this.repo || this.opening) return;
     this.state = state;
+    this.position(this.scope).state = state;
     this.storage.setItem("state", state);
     this.list = null;
     this.refresh(cx);
@@ -304,6 +339,12 @@ export default class PullRequests {
       .bg(t.background)
       .text_color(t.foreground)
       .text_size(TEXT.body)
+      .child(C.panelHeader(t, "pr", "Pull requests", this.openRepo ?? panelPlace()?.folder?.split(/[\\/]/).pop() ?? this.repo,
+        this.openRepo ? null : this.pickRepo, cx => {
+          if (this.writing || this.loading || !this.current()) return;
+          invalidateGh();
+          this.refresh(cx);
+        }, this.loading || this.writing))
       .child(one ? this.detailHeader(t) : this.listHeader(t))
       .when(Boolean(this.error), (el) => el.child(this.message(this.error, t.blocked).id("pr-error")))
       .child(
@@ -315,12 +356,13 @@ export default class PullRequests {
           .gap(2)
           .overflow_y_scrollbar()
           .mode("hover")
+          .track_scroll(one ? this.detailScroll : this.listScroll)
           .children(one ? this.detail(t) : this.rows(t)),
       );
   }
 
   message(text, color) {
-    return div().flex_none().px(10).py(8).text_size(TEXT.small).whitespace_normal().text_color(color).child(text);
+    return C.message(theme(), text).flex_none().whitespace_normal().text_color(color);
   }
 
   iconButton(id, icon, label, onClick, t) {
@@ -338,18 +380,8 @@ export default class PullRequests {
       .child(label);
   }
 
-  refreshButton(t) {
-    return this.loading || this.writing
-      ? div().size(26).flex_none().flex().items_center().justify_center().child(Icon("spinner", 13).text_color(t.dim).spin(900))
-      : this.iconButton("pr-refresh", "refresh", "Refresh", (cx) => {
-          if (this.writing || this.loading) return;
-          invalidateGh();
-          this.refresh(cx);
-        }, t);
-  }
-
   bar(t) {
-    return h_flex().flex_none().h(42).px(8).gap(4).items_center().border_b(1).border_color(t.border);
+    return h_flex().flex_none().h(32).px(8).gap(4).items_center().border_b(1).border_color(t.border);
   }
 
   listHeader(t) {
@@ -362,8 +394,7 @@ export default class PullRequests {
           }),
         ),
       )
-      .child(div().flex_1())
-      .child(this.refreshButton(t));
+      .child(div().flex_1());
   }
 
   rows(t) {
@@ -389,14 +420,6 @@ export default class PullRequests {
     return { icon: "pull-request", color: t.ansi2, label: "Open" };
   }
 
-  reviewOf(pr, t) {
-    return {
-      APPROVED: { label: "Approved", color: t.ansi2 },
-      CHANGES_REQUESTED: { label: "Changes requested", color: t.ansi1 },
-      REVIEW_REQUIRED: { label: "Review required", color: t.dim },
-    }[pr.reviewDecision];
-  }
-
   dot(state, t) {
     const color = { failed: t.ansi1, running: t.working, passed: t.ansi2, skipped: t.dim }[state];
     return div().id(`dot-${state}`).size(7).flex_none().rounded(4).bg(color).tooltip(`Checks: ${state}`);
@@ -405,20 +428,14 @@ export default class PullRequests {
   row(pr, t) {
     const list = this.list;
     const look = this.lookOf(pr, t);
-    const review = pr.state === "OPEN" ? this.reviewOf(pr, t) : null;
-    return h_flex()
-      .id(`pr-row-${pr.number}`)
-      .flex_none()
-      .px(8)
-      .py(7)
-      .gap(9)
-      .items_start()
-      .rounded(8)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => {
-        if (this.list === list && !this.opening && this.current()) this.show(pr.number, cx);
-      })
+    const badge = pullBadge(t, "pr-list-" + pr.number, pr, {
+      review: pr.state === "OPEN", tip: "Open failed checks",
+      failure: cx => { if (this.list === list && this.current()) openWeb(pr.url + "/checks", cx); },
+    });
+    return C.control(t, "pr-row-" + pr.number, cx => {
+      if (this.list === list && !this.opening && this.current()) this.show(pr.number, cx);
+    }, { name: "#" + pr.number + " " + pr.title, hover: s => s.bg(t.hover) })
+      .px(8).py(7).gap(9).items_start().justify_start().rounded(8)
       .child(div().pt(2).flex_none().child(Icon(look.icon, 14).text_color(look.color)))
       .child(
         v_flex()
@@ -432,19 +449,17 @@ export default class PullRequests {
               .gap(5)
               .text_size(TEXT.caption)
               .text_color(t.dim)
-              .child(div().flex_initial().min_w(0).truncate().child(`#${pr.number} · ${who(pr)} · ${ago(pr.updatedAt)}`))
-              .when(Boolean(review), (el) => el.child(div().flex_none().text_color(review.color).child(review.label))),
+              .child(badge)
+              .child(div().flex_1().min_w(0).truncate().child(`${who(pr)} · ${ago(pr.updatedAt)}`)),
           ),
-      )
-      .when(Boolean(pr.checks), (el) => el.child(div().pt(6).flex_none().child(this.dot(pr.checks, t))));
+      );
   }
 
   detailHeader(t) {
     return this.bar(t)
       .child(this.iconButton("pr-back", "chevron-left", "All pull requests", (cx) => this.back(cx), t))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`#${this.opening}`))
-      .when(Boolean(this.pr), (el) => el.child(this.textButton("pr-github", "Open on GitHub", (cx) => openWeb(this.pr.url, cx), t)))
-      .child(this.refreshButton(t));
+      .when(Boolean(this.pr), (el) => el.child(this.textButton("pr-github", "Open on GitHub", (cx) => openWeb(this.pr.url, cx), t)));
   }
 
   detail(t) {
@@ -476,7 +491,7 @@ export default class PullRequests {
 
   info(pr, t) {
     const look = this.lookOf(pr, t);
-    const review = this.reviewOf(pr, t);
+    const review = reviewStatus(t, pr);
     const fact = (text, color = t.dim) => div().flex_none().text_color(color).child(text);
     return v_flex()
       .id("pr-info")
@@ -541,22 +556,10 @@ export default class PullRequests {
 
   section(id, label, detail, byDefault, t, build, color = null) {
     const open = this.isOpen(id, byDefault);
-    const header = h_flex()
-      .id(`pr-section-${id}`)
-      .flex_none()
-      .h(34)
-      .px(8)
-      .gap(7)
-      .items_center()
-      .border_t(1)
-      .border_color(t.border)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => this.fold(id, byDefault, cx))
-      .child(Icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.dim))
-      .child(div().font_medium().child(label))
-      .child(div().text_size(TEXT.small).text_color(color ?? t.dim).child(detail))
-      .when(id === "files" && open, (el) => el.child(div().flex_1()).child(this.tree.button(t, "git-panel")));
+    const header = C.heading(t, "pr-section-" + id, label, null, {
+      open, sentence: true, fold: cx => this.fold(id, byDefault, cx),
+    }).child(div().text_size(TEXT.small).text_color(color ?? t.dim).child(detail))
+      .when(id === "files" && open, el => el.child(this.tree.button(t, "git-panel")));
     return open ? [header, ...build()] : [header];
   }
 
@@ -569,7 +572,7 @@ export default class PullRequests {
     if (thread && (thread.isOutdated !== false || !Number.isSafeInteger(thread.line) || thread.line < 1 ||
         !["LEFT", "RIGHT"].includes(thread.diffSide))) return openWeb(url, cx);
     cx.spawn(async (cx) => {
-      const range = await comparison(panelPlace(), repo, pr, current);
+      const range = await comparison(panelPlace(), repo, pr, current, false);
       if (!current()) return;
       const file = range?.files.find((f) => f.path === path);
       if (!file || !tab || (pr.range && pr.range.from !== range.from)) return openWeb(url, cx);
@@ -593,12 +596,9 @@ export default class PullRequests {
     this.tree.begin([range.on, range.root, pr.id, range.from, range.to]);
     return this.tree.rows("prs", range.files).map((row) => {
       if (!row.file) return this.tree.folder(t, row);
-      const { path, mark } = row.file;
-      return h_flex().id(`pr-file-${row.index}`).h(25).flex_none().pl(this.tree.indent(row.depth ?? 0)).pr(8).gap(7)
-        .items_center().rounded(7).text_size(TEXT.small).tooltip(path).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.review(pr, path, null, cx))
-        .child(div().w(10).flex_none().text_color(mark === "A" ? t.ansi2 : mark === "D" ? t.ansi1 : t.dim).child(mark))
-        .child(div().flex_1().min_w(0).truncate().child(this.tree.enabled ? path.split("/").pop() : path));
+      return fileRow(t, "pr-file-" + row.index, this.tree, row.file, {
+        depth: row.depth, click: cx => this.review(pr, row.file.path, null, cx),
+      });
     });
   }
 
@@ -646,7 +646,7 @@ export default class PullRequests {
   }
 
   filter(unresolvedOnly, cx) {
-    this.unresolvedOnly = unresolvedOnly;
+    this.detailState.unresolvedOnly = this.unresolvedOnly = unresolvedOnly;
     cx.notify();
   }
 

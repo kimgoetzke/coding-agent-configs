@@ -48,6 +48,21 @@ test("each stack slot initialises only its view and privately imports legacy dat
 const panels = (h) => functionsFrom(new URL("../panels.js", import.meta.url), {...h.host},
   ["panelPlace", "panelShown", "location", "shareChoices", "visible"]);
 
+test("a secondary picker changes the checkout once and ignores an old menu", () => {
+  const h = fixture("prs");
+  const api = functionsFrom(new URL("../panels.js", import.meta.url), h.host, ["panelPlace", "pickerTarget", "selectRepo"]);
+  const target = api.pickerTarget("prs");
+  // The popup host can serialise prop keys in a different order.
+  api.selectRepo({ place: target.place, ...target }, { root: "/nested", kind: "inside" });
+  assert.equal(api.panelPlace().folder, "/nested");
+  api.selectRepo(target, { root: "/stale", kind: "inside" });
+  assert.equal(api.panelPlace().folder, "/nested");
+  const other = api.pickerTarget("prs");
+  h.data.active = "branches";
+  api.selectRepo(other, { root: "/project", kind: "here" });
+  assert.equal(api.panelPlace().folder, "/nested");
+});
+
 test("sharing a mod does not make hidden stack children visible", () => {
   const h = fixture(), api = panels(h);
   for (const name of ["changes","prs","branches"]) {
@@ -165,6 +180,24 @@ test("a branch switch carries both expected ref tips and refuses a moved target"
   assert.deepEqual(JSON.parse(JSON.stringify(requests[0].expect)),{branch:"main",refs:[["HEAD",tip],["refs/heads/topic",r.oid]]});
 });
 
+test("remote navigation reads the remote tip; tracking pins it and HEAD", async () => {
+  const h = fixture("changes"), requests = [], shown = [];
+  const main = view(new URL("../main.js", import.meta.url), h.host);
+  const r = { tab:"a", space:"s", generation:0, at:Date.now(), folder:"/project", machine:null,
+    action:"show", kind:"remote", name:"origin/topic", oid:"a".repeat(40) };
+  const tip = "b".repeat(40);
+  Object.assign(main, { choice:{}, root:r.folder, on:null, status:{branch:"main",oid:tip}, heads:[],
+    remotes:[{ name:r.name, branch:"topic", remote:"origin", sha:r.oid }],
+    go: (sha, reveal) => shown.push([sha, reveal]), act: async req => requests.push(req) });
+  await main.runBranchAction(r, {});
+  assert.deepEqual(shown, [[r.oid, true]]);
+  assert.equal(requests.length, 0);
+  await main.runBranchAction({ ...r, action:"switch" }, {});
+  assert.equal(requests[0].op, "track");
+  assert.equal(requests[0].name, "refs/remotes/origin/topic");
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].expect.refs)), [["HEAD",tip],["refs/remotes/origin/topic",r.oid]]);
+});
+
 test("new branch requests preserve the starting commit across the naming dialog", () => {
   const h = fixture("changes");
   const ops = functionsFrom(new URL("../ops.js",import.meta.url), { ...h.host, probe: () => null }, ["request", "take"]);
@@ -204,6 +237,10 @@ test("standalone copies cannot reset the Changes slot's checkout on start", () =
     });
     if (props.bare && !props.view) h.values.set("choice",choices);
     else h.values.clear();
+    if (props.bare && !props.view) {
+      api.shareChoices(JSON.parse(choices));
+      h.values.set("choice", '{}'); // a sibling changed checkout while Changes was closed
+    }
     main.init(props, cx);
     assert.equal(api.panelPlace().folder,"/project/sub");
   }

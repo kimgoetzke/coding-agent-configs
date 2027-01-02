@@ -8,7 +8,8 @@ function sourceOf(url) {
   const source = readFileSync(url, "utf8");
   const tree = source.includes('import { FileTree }') ? sourceOf(new URL("./file-tree.js", url)) : "";
   const panels = source.includes('from "./panels.js"') ? sourceOf(new URL("./panels.js", url)) : "";
-  return panels + tree + source.replace(/^import .*;$/gm, "");
+  const rows = source.includes('from "./panel-rows.js"') ? sourceOf(new URL("./panel-rows.js", url)) : "";
+  return panels + tree + rows + source.replace(/^import .*;$/gm, "");
 }
 
 export function functionsFrom(moduleURL, host, names) {

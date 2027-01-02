@@ -1,5 +1,6 @@
 // What is in the repository, what GitHub knows about it, and the only commands that change it:
 // removing a clean worktree, deleting a branch, and putting a deleted branch back.
+import { refArgs, parseRefs } from "../git.js";
 import { exec } from "herdr";
 import { repositoryOf, localGh } from "../github-local.js";
 
@@ -41,6 +42,15 @@ const BRANCH = [
   "%(worktreepath)",
 ].join("%09");
 const BASES = ["refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"];
+
+// Presentation data only. Destructive operations always re-read readLocal.
+export async function readRefs(at) {
+  const [raw, names, head] = await Promise.all([
+    git(at, refArgs), git(at, ["remote"]), git(at, ["branch", "--show-current"]),
+  ]);
+  const remoteNames = lines(names);
+  return { ...parseRefs(raw, remoteNames), remoteNames, branch: head.trim() };
+}
 
 // Branches and worktrees as they are now. Reads only.
 export async function readLocal(at, { name, path } = {}) {
@@ -139,7 +149,7 @@ async function page(repo, part, after) {
   const variables = part.map((_branch, i) => `$b${i}:String!,$r${i}:String!`).join(",");
   const fields = part.map((_branch, i) =>
     `p${i}:pullRequests(headRefName:$b${i},first:40,after:$after,orderBy:{field:UPDATED_AT,direction:DESC})` +
-    `{pageInfo{hasNextPage endCursor} nodes{number url state headRefOid headRepository{nameWithOwner}}} ` +
+    `{pageInfo{hasNextPage endCursor} nodes{number url state isDraft reviewDecision headRefOid headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}} ` +
     `r${i}:ref(qualifiedName:$r${i}){target{oid}}`,
   );
   const query = `query($owner:String!,$name:String!,$after:String,${variables}){repository(owner:$owner,name:$name){${fields.join(" ")}}}`;

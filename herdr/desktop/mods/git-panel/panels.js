@@ -16,6 +16,7 @@ function visibility(node, panel, shown = true) {
   return found;
 }
 
+export const hasBranches = () => visibility(layout(), "branches") !== null;
 export const panelShown = panel => visibility(layout(), panel) === true;
 // Standalone Changes windows need not have a slot in the layout.
 export const visible = () => visibility(layout(), "changes") !== false;
@@ -46,6 +47,20 @@ function terminalFolder(space, tab) {
 const CHOICES = "git-panel.checkouts";
 export function shareChoices(current) {
   if (JSON.stringify(shared(CHOICES) ?? {}) !== JSON.stringify(current)) setShared(CHOICES, current);
+}
+
+export function pickerTarget(panel) {
+  if (!panelShown(panel)) return null;
+  return { panel, tab: focused()?.tab, key: JSON.stringify(location()), place: placeKey(panelPlace()) };
+}
+
+export function selectRepo(target, repo) {
+  const now = target && pickerTarget(target.panel);
+  if (!now || now.tab !== target.tab || now.key !== target.key || now.place !== target.place) return;
+  const choices = { ...shared(CHOICES) };
+  if (repo.kind === "here") delete choices[target.key];
+  else choices[target.key] = repo.root;
+  shareChoices(choices);
 }
 
 export function panelPlace() {
