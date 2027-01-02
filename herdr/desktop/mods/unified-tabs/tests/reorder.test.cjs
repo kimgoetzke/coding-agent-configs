@@ -365,8 +365,8 @@ test("Changes shows a mauve corner badge for staged, unstaged or untracked files
     assert.equal(badge.border, undefined);
     assert.equal(badge.border_color, undefined);
     assert.ok(badge.size > 6 && badge.top < 0 && badge.right < 0);
-    assert.equal(nodes.get("panel-changes").styles.bg, "#c77dbb17");
-    assert.equal(nodes.get("changes-outline").styles.border_color, "#c77dbb55");
+    assert.equal(nodes.get("panel-changes").styles.bg, undefined);
+    assert.ok(!nodes.has("changes-outline"));
     assert.equal(nodes.get("panel-files").styles.bg, undefined);
     git.layout.panel.hidden = false;
     draw();

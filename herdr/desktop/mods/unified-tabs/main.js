@@ -583,9 +583,7 @@ export default class Tabs extends View {
         .accessibility_label(hint).when(!panelLabels || dirty, el => el.tooltip(hint))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label))
-        // Overlay the outline and dot so a status change never shifts the drag targets.
-        .when(dirty && !on, el => el.bg(t.ansi5 + "17").child(div().id("changes-outline").absolute().inset_0()
-          .rounded(7).border_1().border_color(t.ansi5 + "55")))
+        // Overlay the badge so it never shifts the drag targets.
         .when(dirty, el => el.child(div().id("changes-dot").absolute().top(-3).right(panelLabels ? -3 : -2)
           .size(11).rounded(6).bg(t.ansi5)));
       const slot = h_flex().id(`panel-slot-${id}`).relative().h(TAB_HEIGHT).px(panelLabels ? PANEL_PAD : 2)
