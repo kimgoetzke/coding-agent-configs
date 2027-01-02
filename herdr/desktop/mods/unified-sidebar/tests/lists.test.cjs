@@ -352,6 +352,104 @@ test("right-clicking an agent offers only other spaces on its machine", async ()
   assert.deepEqual(ran, []);
 });
 
+function reviewOption(h, address = "t1") {
+  find(h.mod.render(), "ag-" + address).handlers.right({}, h.cx);
+  return find(h.mod.render(), "review-" + address);
+}
+
+test("Mark as done uses real Done priority and card colours without changing or focusing the agent", async () => {
+  const h = await harness({ tab: "unified" });
+  const { live, mod, ran, cx } = h;
+  const [idle, , other] = live.agents;
+  other.status = "working";
+  const option = reviewOption(h);
+  assert.match(text(option), /Mark as done/);
+  option.handlers.click({}, cx);
+  const tree = mod.render();
+  assert.equal(find(tree, "move-t1"), undefined);
+  assert.equal(find(tree, "card-sp-shop").background, "done18");
+  assert.ok(find(tree, "sp-shop-sec-3"));
+  assert.deepEqual(live.order, ["t1", "t3", "t2"]);
+  assert.equal(idle.status, "idle");
+  assert.deepEqual(ran, []);
+  other.status = "blocked";
+  assert.equal(find(mod.render(), "card-sp-shop").background, "blocked18");
+  idle.pinned = true;
+  assert.equal(find(mod.render(), "card-pinned").background, "done18");
+  const undo = reviewOption(h);
+  assert.match(text(undo), /Clear mark/);
+  undo.handlers.click({}, cx);
+  assert.equal(find(mod.render(), "card-pinned").background, "foreground08");
+});
+
+test("marking a focused agent waits for a visit after leaving, even across a sidebar restart", async () => {
+  const h = await harness({ tab: "unified" });
+  const { mod, context, cx, live } = h;
+  const a = live.agents[0];
+  a.since = 100;
+  let terminal = a.address;
+  context.focused = () => ({ terminal });
+  const status = () => mod.agents.readView().model.find(x => x.address === a.address)?.status;
+  reviewOption(h).handlers.click({}, cx);
+  assert.equal(status(), "done");
+  const restart = () => { mod.agents = new context.Agents(); mod.agents.init({}, cx); };
+  restart();
+  context.agents = () => [];
+  mod.render();
+  context.agents = () => live.agents;
+  assert.equal(status(), "done");
+  terminal = "t2";
+  assert.equal(status(), "done");
+  restart();
+  assert.equal(status(), "done");
+  terminal = "t1";
+  assert.equal(status(), "idle");
+  terminal = "t2";
+  restart();
+  assert.equal(status(), "idle");
+});
+
+test("an unfocused mark clears on the next visit, resumed work or a new idle report", async () => {
+  const h = await harness({ tab: "agents" });
+  const { mod, context, cx, live } = h;
+  const a = live.agents[0];
+  a.since = 100;
+  let terminal = "t3";
+  context.focused = () => ({ terminal });
+  const status = () => mod.agents.readView().model[0].status;
+  const mark = () => {
+    reviewOption(h).handlers.click({}, cx);
+    assert.equal(status(), "done");
+  };
+  mark();
+  terminal = "t1";
+  assert.equal(status(), "idle");
+  terminal = "t3";
+  for (const state of ["working", "blocked", "done"]) {
+    mark();
+    a.status = state;
+    assert.equal(status(), state);
+    a.status = "idle";
+    assert.equal(status(), "idle");
+  }
+  mark();
+  a.since++;
+  assert.equal(status(), "idle", "work that finished between draws also clears the mark");
+});
+
+test("only idle agents offer marking and a stale menu cannot mark a different turn", async () => {
+  for (const state of ["working", "blocked", "done"]) {
+    const h = await harness();
+    h.live.agents[0].status = state;
+    assert.equal(reviewOption(h), undefined);
+  }
+  const h = await harness();
+  const option = reviewOption(h);
+  h.live.agents[0].since = 101;
+  option.handlers.click({}, h.cx);
+  assert.equal(h.mod.agents.readView().model[0].status, "idle");
+});
+
 async function moveFixture() {
   const pane = { pane: "p-t1", terminal: "t1", tab: "a" };
   const panes = [pane];

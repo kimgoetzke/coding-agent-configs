@@ -72,6 +72,9 @@ function title(tab, l) {
   return tab.named ? tab.name : (prog ?? tab.name);
 }
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+// A new report supersedes a reminder, even if the entire turn happened between
+// draws. Older remote cores don't supply a timestamp; tie it to the pane then.
+const reportKey = (a) => a.since ?? a.pane;
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
 const kidStatus = (k, listed) => {
@@ -172,7 +175,7 @@ export class Agents {
   init(_props, cx) {
     this.sortOpen = false;
     this.sortFocus = cx.focus_handle();
-    this.moveFocus = cx.focus_handle();
+    this.menuFocus = cx.focus_handle();
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     try {
@@ -202,19 +205,44 @@ export class Agents {
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
   // finished agent turns done into idle, and looking isn't the agent doing anything.
-  track(list, now) {
+  track(list, now, focus) {
     let dirty = false;
     for (const a of list) {
       const s = a.status === "done" ? "idle" : a.status;
-      if (this.changed[a.address]?.s === s) continue;
-      this.changed[a.address] = { s, at: now };
-      dirty = true;
+      const last = this.changed[a.address];
+      if (last?.s !== s) {
+        this.changed[a.address] = { s, at: now };
+        dirty = true;
+        continue;
+      }
+      const mark = last.review;
+      if (!mark) continue;
+      // Marking the current session must survive until we leave and return.
+      // Missing focus during start-up isn't evidence that we left.
+      if (a.status !== "idle" || mark.report !== reportKey(a) ||
+          (!mark.waitForLeave && focus?.terminal === a.address)) {
+        delete last.review;
+        dirty = true;
+      } else if (mark.waitForLeave && focus && focus.terminal !== a.address) {
+        mark.waitForLeave = false;
+        dirty = true;
+      }
     }
     if (!dirty) return;
     // Gone and old: the list alone is empty right after a start.
     const listed = new Set(list.map((a) => a.address));
     for (const [k, c] of Object.entries(this.changed))
       if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
+    localStorage.setItem("changed", JSON.stringify(this.changed));
+  }
+
+  toggleReview({ address, pane, report, marked }) {
+    const live = agents().find((a) => a.address === address && a.pane === pane);
+    const last = this.changed[address];
+    if (live?.status !== "idle" || reportKey(live) !== report) return;
+    if (last?.s !== "idle" || Boolean(last.review) !== marked) return;
+    if (marked) delete last.review;
+    else last.review = { report, waitForLeave: focused()?.terminal === address };
     localStorage.setItem("changed", JSON.stringify(this.changed));
   }
 
@@ -450,9 +478,12 @@ export class Agents {
     const sort = sortOf();
     const all = terminals();
     const now = Date.now();
-    const unordered = agents();
-    this.listed = new Map(unordered.map((a) => [a.address, a.status]));
-    this.track(unordered, now);
+    const reported = agents();
+    const focus = focused();
+    this.listed = new Map(reported.map((a) => [a.address, a.status]));
+    this.track(reported, now, focus);
+    // Only the sidebar sees the override. Keep the original activity timestamp.
+    const unordered = reported.map((a) => this.changed[a.address]?.review ? { ...a, status: "done" } : a);
     this.migratePins(all);
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
@@ -499,7 +530,6 @@ export class Agents {
         )
       : unpinned;
     const list = [...pinned, ...rest];
-    const focus = focused();
     return {
       sort,
       count: shown.length,
@@ -667,7 +697,7 @@ export class Agents {
     if (view.collapsed) return [this.railRow(a, i, t)];
     const subs = this.tree(view.all, a.address, [], view.childrenByParent);
     let row = this.agentRow(a, subs, view, t);
-    if (this.movePane === a.pane) row = this.moveMenu(a, row, view, t);
+    if (this.menuPane === a.pane) row = this.agentMenu(a, row, view, t);
     if (this.folded.has(a.address)) return [row];
     return [row, ...subs.map((s) => this.subRow(t, s, view.shown, view.byPriority || view.spacePriority))];
   }
@@ -701,24 +731,37 @@ export class Agents {
       );
   }
 
-  moveMenu(a, row, view, t) {
+  agentMenu(a, row, view, t) {
+    const marked = Boolean(this.changed[a.address]?.review);
+    const review = { address: a.address, pane: a.pane, report: reportKey(a), marked };
     const source = view.sp.find((s) => s.id === a.space);
     const choices = view.sp.filter((s) => s.id !== a.space && s.machine === source?.machine);
     const dismiss = (cx) => {
-      this.movePane = null;
+      this.menuPane = null;
       cx.notify();
     };
     const body = v_flex()
       .id(`move-${a.address}`)
       .w(236).max_h(320).p(5).rounded(8).border_1().border_color(t.border)
       .bg(t.popover).text_color(t.foreground).overflow_y_scrollbar()
-      .track_focus(this.moveFocus)
+      .track_focus(this.menuFocus)
       .on_mouse_down_out((_e, cx) => dismiss(cx))
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;
         cx.stop_propagation();
         dismiss(cx);
       })
+      .when(a.status === "idle" || marked, (el) => el.child(MenuOption({
+        id: `review-${a.address}`,
+        icon: "check",
+        label: marked ? "Clear mark" : "Mark as done",
+        onClick: (cx) => {
+          cx.stop_propagation();
+          if (this.menuPane !== review.pane) return;
+          this.toggleReview(review);
+          dismiss(cx);
+        },
+      })))
       .child(MenuLabel("Move to space…"))
       .when(!choices.length, (el) => el.child(MenuLabel("No other space on this machine")))
       .children(choices.map((space) => MenuOption({
@@ -727,7 +770,7 @@ export class Agents {
         label: choices.some((s) => s.id !== space.id && s.name === space.name) ? `${space.name} (${space.index})` : space.name,
         onClick: (cx) => {
           cx.stop_propagation();
-          if (this.movePane !== a.pane) return;
+          if (this.menuPane !== a.pane) return;
           dismiss(cx);
           moveAgent(a, space, cx);
         },
@@ -759,8 +802,8 @@ export class Agents {
       })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.movePane = a.pane;
-        this.moveFocus.focus();
+        this.menuPane = a.pane;
+        this.menuFocus.focus();
         cx.notify();
       })
       .on_click(() => run("pane.focus", { pane: a.pane }))
