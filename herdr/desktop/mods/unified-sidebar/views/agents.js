@@ -745,6 +745,8 @@ export class Agents {
     };
     const cwd = source && !source.machine && !a.address.includes("/")
       && view.allPanes.find(p => p.pane === a.pane && p.terminal === a.address)?.cwd;
+    const editors = cwd ? view.editors : [];
+    const divider = () => div().mx(7).my(4).h(1).flex_none().bg(t.border);
     const body = v_flex()
       .id(`move-${a.address}`)
       .w(236).max_h(320).p(5).rounded(8).border_1().border_color(t.border)
@@ -756,17 +758,6 @@ export class Agents {
         cx.stop_propagation();
         dismiss(cx);
       })
-      .children((cwd ? view.editors : []).map((editor, i) => MenuOption({
-        id: `ide-${a.address}-${i}`,
-        icon: "monitor",
-        label: `Open in ${editor}`,
-        onClick: cx => {
-          cx.stop_propagation();
-          if (this.menuPane !== a.pane) return;
-          dismiss(cx);
-          idePopup(cwd, { editor });
-        },
-      })))
       .when(a.status === "idle" || marked, (el) => el.child(MenuOption({
         id: `review-${a.address}`,
         icon: "check",
@@ -777,7 +768,7 @@ export class Agents {
           this.toggleReview(review);
           dismiss(cx);
         },
-      })))
+      })).child(divider()))
       .child(MenuLabel("Move to space…"))
       .when(!choices.length, (el) => el.child(MenuLabel("No other space on this machine")))
       .children(choices.map((space) => MenuOption({
@@ -789,6 +780,18 @@ export class Agents {
           if (this.menuPane !== a.pane) return;
           dismiss(cx);
           moveAgent(a, space, cx);
+        },
+      })))
+      .when(editors.length > 0, el => el.child(divider()).child(MenuLabel("Open with…")))
+      .children(editors.map((editor, i) => MenuOption({
+        id: `ide-${a.address}-${i}`,
+        icon: "monitor",
+        label: editor,
+        onClick: cx => {
+          cx.stop_propagation();
+          if (this.menuPane !== a.pane) return;
+          dismiss(cx);
+          idePopup(cwd, { editor });
         },
       })));
     return Popup.new(`destinations-${a.address}`, row).anchor("bottom_left").content(body);

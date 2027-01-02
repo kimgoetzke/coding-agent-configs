@@ -340,12 +340,18 @@ test("a split mod tab shows the head any of its panes published", async () => {
   assert.doesNotMatch(row, /pull-request/);
 });
 
+const isDivider = row => "background" in row && row.background === "border";
+
 test("right-clicking an agent offers only other spaces on its machine", async () => {
   const { mod, spaces, cx, ran } = await harness({ tab: "unified" });
   spaces.push({ id: "remote/work", machine: "remote", name: "Other machine", tabs: [] });
   find(mod.render(), "ag-t1").handlers.right({}, cx);
   const menu = find(mod.render(), "move-t1");
   assert.match(text(menu), /Move to space/);
+  assert.equal(menu.nodes.filter(isDivider).length, 1, "only the divider after Mark as done");
+  assert.doesNotMatch(text(menu), /Open with/);
+  find(mod.render(), "ag-t3").handlers.right({}, cx);
+  assert.ok(!find(mod.render(), "move-t3").nodes.some(isDivider), "no leading divider on a busy agent");
   assert.ok(find(menu, "move-to-docs"));
   assert.equal(find(menu, "move-to-shop"), undefined);
   assert.equal(find(menu, "move-to-remote/work"), undefined);
@@ -367,7 +373,9 @@ test("Open in IDE follows the clicked agent, terminal or space, not the focused 
   sharedValues["ide-integration.v1"] = ["IDEA", "Zed"].map(name => ({ name, executable: name, enabled: true, args: [] }));
   right("ag-t1");
   const menu = find(mod.render(), "move-t1");
-  assert.match(text(menu), /Open in IDEA.*Open in Zed.*Mark as done.*Move to space/);
+  assert.deepEqual(menu.nodes.map(row => isDivider(row) ? "—" : text(row).replace(/^svg:\S+\s*/, "")), [
+    "Mark as done", "—", "Move to space…", "docs", "—", "Open with…", "IDEA", "Zed",
+  ]);
   find(menu, "ide-t1-1").handlers.click({}, cx);
   right("tab-d");
   mod.spaces.git[JSON.stringify([null, "/main"])] = { linked: true, repo: "[null, \"/main/.git\"]" };
