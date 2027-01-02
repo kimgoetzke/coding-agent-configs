@@ -1,0 +1,8 @@
+Herdr Power Tools
+Copyright 2026 Stefano Ginella
+
+Git Panel and its test helpers from
+https://github.com/stefanoginella/herdr-powertools/tree/044d10d6dd30eca6675072d926757368a66eaf01
+(packages/git-panel/mods/git-panel and docs/tests).
+Apache License 2.0 (LICENSE). Modified to share the file tree view with Git Diff
+and run the tests locally.

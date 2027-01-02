@@ -1,4 +1,4 @@
-// Modified for this fork: colour visible lines with Prism and the active Herdr theme.
+// Modified for this fork: Prism highlighting and a shared flat/tree file view.
 // The diff pane: what the Git panel's selection changed, file by file, beside the terminals.
 // One a tab (props { tab }). What it shows is asked for through shared `git-diff.open`:
 //   { tab, root, on, source, path, group, at }
@@ -43,6 +43,7 @@ import * as images from "./images.js";
 import * as history from "./history.js";
 import * as review from "./review.js";
 import * as syntax from "./syntax.js";
+import { FileTree } from "./file-tree.js";
 import * as wrap from "./wrap.js";
 import { guard } from "./git-guard.js";
 import FilePicker, { FILE_PICK } from "./file-picker.js";
@@ -129,6 +130,8 @@ const hard = (text) => text.replace(/ /g, " ");
 const sourceKey = review.sourceKey;
 
 export default class GitDiff extends View {
+  tree = new FileTree();
+
   init(_props, cx) {
     const p = props() ?? {};
     if (p.reviewNotes) {
@@ -509,7 +512,12 @@ export default class GitDiff extends View {
 
   // Every file, in the order drawn, each with its group.
   all() {
-    return this.groups.flatMap((g) => g.files.map((f) => ({ ...f, group: g.id })));
+    let remaining = FILES;
+    return this.groups.flatMap(g => {
+      const files = this.tree.order(g.files, remaining);
+      remaining -= files.length;
+      return files.map(f => ({ ...f, group: g.id }));
+    });
   }
 
   file() {
@@ -1188,6 +1196,7 @@ export default class GitDiff extends View {
       .when(Boolean(past && this.before), (e) => e.child(this.button(t, "gd-back", CHROME("chevron-left"), "Back to what was shown before (B)", "back")))
       .when(!this.narrow() && all.length > 0, (e) => e.child(this.button(t, "gd-toggle-list", CHROME("panel-left"),
         `${this.listHidden ? "Show" : "Hide"} ${past ? "commit" : "file"} list`, "toggle-list", { label: past ? "Commits" : "Files", on: !this.listHidden })))
+      .when(!past && this.listShown(), e => e.child(this.tree.button(t, MOD, () => this.press())))
       .child(div().id("gd-title").min_w(0).max_w("55%").truncate().font_semibold().when(past, (e) => e.tooltip(String(s.path))).child(title))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(sub))
       .when(all.length > 0, (e) => e
@@ -1215,24 +1224,31 @@ export default class GitDiff extends View {
   }
 
   list(t) {
-    const out = [];
-    let n = 0;
+    const out = [], { root, on, source } = this.req;
+    this.tree.begin([on, root, source], this.cur && this.cur.group + ":" + this.cur.path);
+    let remaining = FILES;
     for (const g of this.groups) {
+      if (!remaining) break;
       if (this.groups.length > 1 || g.id !== "files") out.push(C.heading(t, `gd-g-${g.id}`, g.label, g.files.length));
-      for (const f of g.files) {
-        if (++n > FILES) break;
+      const files = g.files.slice(0, remaining);
+      remaining -= files.length;
+      for (const row of this.tree.rows(g.id, files)) {
+        if (!row.file) { out.push(this.tree.folder(t, row)); continue; }
+        const f = row.file, tree = row.depth !== undefined;
         const file = { ...f, group: g.id }, on = this.cur?.path === f.path && this.cur?.group === g.id, viewed = this.isViewed(file);
-        out.push(h_flex().id(`gd-f-${g.id}-${n}`).h(26).flex_none().px(8).gap(7).items_center().rounded(7).cursor_pointer().tooltip(f.path)
+        out.push(h_flex().id(`gd-f-${g.id}-${row.index}`).h(26).flex_none().pl(this.tree.indent(row.depth ?? 0)).pr(8)
+          .gap(7).items_center().rounded(7).cursor_pointer().tooltip(f.path)
           .when(on, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => { this.select(file, cx); this.handle.focus(); cx.notify(); })
           .child(viewed ? svg(CHROME("check")).size(12).flex_none().text_color(t.ansi2) : div().w(12).flex_none())
           .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
-          .child(div().flex_none().max_w(150).truncate().text_color(viewed ? t.muted : t.foreground).child(base(f.path)))
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(f.path)))
+          .child((tree ? div().flex_1().min_w(0) : div().flex_none().max_w(150)).truncate().text_color(viewed ? t.muted : t.foreground).child(base(f.path)))
+          .when(!tree, e => e.child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parent(f.path))))
           .child(this.counts(t, f)));
       }
     }
-    if (n > FILES) out.push(div().px(8).h(22).text_size(11).text_color(t.dim).child(`and ${n - FILES} more`));
+    const more = this.groups.reduce((n, g) => n + g.files.length, 0) - FILES;
+    if (more > 0) out.push(div().px(8).h(22).text_size(11).text_color(t.dim).child(`and ${more} more`));
     return div().w(LIST).flex_none().h_full().relative().border_r(1).border_color(t.border)
       .child(v_flex().id("gd-files").absolute().inset_0().overflow_y_scroll().p(6).children(out))
       .child(Scrollbar.vertical("gd-files").absolute().inset_0());

@@ -1,9 +1,14 @@
+// Modified for this fork: include the file tree in the isolated host.
 // Exercise a mod's view methods with an isolated Herdr host. Test imports supply
 // only the services the interaction uses. No owner's app state or CLI is read.
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-const sourceOf = url => readFileSync(url, "utf8").replace(/^import .*;$/gm, "");
+function sourceOf(url) {
+  const source = readFileSync(url, "utf8");
+  const tree = source.includes('import { FileTree }') ? sourceOf(new URL("./file-tree.js", url)) : "";
+  return tree + source.replace(/^import .*;$/gm, "");
+}
 
 export function functionsFrom(moduleURL, host, names) {
   const source = sourceOf(moduleURL).replace(/^export (?:default )?/gm, "");
@@ -14,7 +19,7 @@ export function view(moduleURL, host = {}) {
   const source = sourceOf(moduleURL)
     .replace("export default class ", "const Mod = class ")
     .replace(/^export /gm, "");
-  return runInNewContext(source + "\nnew Mod()", { View: class {}, ...host }, { filename: moduleURL.pathname });
+  return runInNewContext(source + "\nnew Mod()", { View: class {}, shared: () => null, ...host }, { filename: moduleURL.pathname });
 }
 
 export function events() {
