@@ -16,7 +16,14 @@ export default function (pi: ExtensionAPI) {
         hasUI: ctx.hasUI,
       },
       {
-        confirm: ctx.hasUI ? (request) => showCommandApprovalDialog(ctx, request) : undefined,
+        confirm: async (request) => {
+          const startedAt = Date.now();
+          const outcome = await showCommandApprovalDialog(ctx, request);
+          if (ctx.mode === "tui") {
+            pi.events.emit("message-timestamps:dialog", { startedAt, outcome });
+          }
+          return outcome;
+        },
         notify: ctx.hasUI
           ? (message, level) => {
               ctx.ui.notify(message, level);

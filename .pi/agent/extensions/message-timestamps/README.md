@@ -1,29 +1,25 @@
 # message-timestamps
 
-Adds timestamps to user submissions and agent responses in the conversation history.
+Shows local times in Pi's interactive transcript. Timestamps are separate session entries, so they survive reopening a chat without changing prompts, model context or Up-arrow history.
 
-## Visual
+```text
+Can you fix this bug?
+Sent · 02 Jan 2027 · 10:15:14
 
-User messages — timestamp appended inside the message box, sharing its `userMessageBg` background:
+Question asked · 02 Jan 2027 · 10:15:32
+Answered · 02 Jan 2027 · 10:16:12 · Waited 40s
 
-```
-What's the capital of France?
+Approval requested · 02 Jan 2027 · 10:16:30
+Approved · 02 Jan 2027 · 10:16:38 · Waited 8s
 
-Sent · 04 May 2026 · 14:30:00
-```
-
-Agent responses — timestamp appended after the response, including response duration:
-
-```
-Paris is the capital of France.
-
-Received · 04 May 2026 · 14:30:15 · Took 15s
+Fixed the bug. All tests pass.
+Received · 02 Jan 2027 · 10:17:32 · Took 2m 18s
 ```
 
-Both timestamps use the theme's `accent` colour.
+- **Sent** appears immediately below each delivered interactive prompt. Queued messages show their submission time, not their delivery time.
+- **Received** appears when Pi settles after a final text reply, including any retries and queued follow-ups. Aborted, failed and tool-only runs get no receipt. **Took** counts elapsed time since the last delivered user submission, including time spent waiting for you.
+- **Waited** covers one complete questionnaire or command approval. Both times appear together when the dialogue closes. Switching to chat, declining and asking for an explanation have distinct labels. Automatic policy decisions produce no timestamps.
 
-## Behaviour
+Use the matching `ask-user-question` and `command-policy` extensions for dialogue timings. They publish only the start time and outcome on `message-timestamps:dialog`, not the command, questions or answers.
 
-- **User messages**: timestamp appended via `input` event transform. Skips `/` skill invocations (the timestamp would leak into skill args) and `!` shell invocations (the timestamp would be executed as a shell command). Extension commands (`/cmd`) are unaffected — they are matched before the `input` event fires.
-- **Agent responses**: timestamp appended via `agent_end` — fires once the full response is received, so the time is accurate. Includes elapsed time since the user submitted. Skips tool-only and thinking-only turns. Only active when a UI is present.
-- Old sessions that used `sendMessage`-based injection (custom type `submit-timestamp`) are still rendered correctly via a registered message renderer.
+Tested with Pi 1.10.0. Requires `registerEntryRenderer` and `agent_settled`. Older custom timestamps still render. This extension does not rewrite timestamps embedded in old prompts or recover past response times that were never saved.

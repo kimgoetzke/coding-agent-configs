@@ -82,10 +82,13 @@ export default function askUserQuestionExtension(pi: ExtensionAPI): void {
         return unavailable(questions);
       }
 
+      const startedAt = Date.now();
       const result = await ctx.ui.custom<DialogResult>(
         (tui, theme, _keybindings, done) => new QuestionDialog(tui, theme, questions, done),
         { blocked: { kind: "question", message: "Waiting for your answer" } },
       );
+
+      pi.events.emit("message-timestamps:dialog", { startedAt, outcome: result?.kind ?? "chat" });
 
       if (!result || result.kind === "chat") {
         const questionIndex = result?.kind === "chat" ? result.questionIndex : 0;
