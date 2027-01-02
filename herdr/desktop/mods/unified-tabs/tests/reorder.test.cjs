@@ -38,7 +38,7 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     openOverlay(spec) { overlays.set("layer", spec); return "layer"; }, closeOverlay(id) { overlays.delete(id); },
     View: class {}, props: () => git.props ?? {}, spaces: () => [space], panes: () => git.panes ?? [],
     focused: () => git.focus, exec: git.exec,
-    theme: () => ({ accent: "blue", ansi3: "#e0bb65", ansi5: "#c77dbb", chrome: "#111213", background: "#191a1c", selected: "selected" }), settings: () => ({ zoom: 1 }), window: () => ({ active: git.active }),
+    theme: () => ({ accent: "blue", ansi1: "#f75464", ansi3: "#e0bb65", ansi5: "#c77dbb", chrome: "#111213", background: "#191a1c", selected: "selected" }), settings: () => ({ zoom: 1 }), window: () => ({ active: git.active }),
     layout: () => ({}), findNode: (_, id) => git.layout?.[id], SIDEBAR: {}, rememberWidth() {}, sidebarMode() {},
     div: element, h_flex: element, svg: element, PathBuilder: { fill: element },
     ScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({ x: 0 }), viewport_size: () => ({ width: 0 }) }) },
@@ -347,6 +347,40 @@ test("dragging another tab to the workspace edge previews then docks without mov
   assert.deepEqual(ran, []);
 });
 
+test("a third tab gets a red no-drop preview and can still be reordered", async () => {
+  const state = sideViews(), writes = [];
+  const pair = { tab: "b", owner: "a", space: "s", terminal: "t3" };
+  state.layout["ut-header"] = { content: { props: { dock: pair } } };
+  state.layout["ut-side"] = { hidden: false };
+  state.dock = {
+    dockSource: () => pair,
+    dockTarget: (_e, _height, _zoom, _panel, _margin, occupied) => occupied
+      ? { edge: "blocked", box: { left: 0, top: 46, width: 824, height: 746 } } : null,
+    changeDock: async spec => writes.push(spec),
+    window: Object.assign(() => ({}), { viewport_size: () => ({ height: 800 }) }),
+  };
+  const { pointer, ran, overlays, tick } = bar(undefined, undefined, state);
+  const middle = { x: 420, y: 300 };
+  pointer("tab-slot-c", 250, "press");
+  pointer(null, 420, "move", 1, middle);
+  const layer = bar(undefined, undefined, { props: overlays.get("layer").props });
+  const preview = layer.nodes.get("dock-preview").styles;
+  assert.equal(preview.w, 824);
+  assert.match(preview.bg, /^#f75464/);
+  assert.ok("cursor_not_allowed" in preview);
+  pointer(null, 420, "release", 1, middle);
+  await tick();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(ran, []);
+  assert.equal(overlays.size, 0);
+  pointer("tab-slot-c", 250, "press");
+  pointer(null, 420, "move", 1, middle);
+  pointer("tab-slot-a", 10, "move");
+  assert.equal(overlays.size, 0);
+  pointer("tab-slot-a", 10, "release");
+  assert.deepEqual(ran, [["tab.move", { id: "c", index: 1 }]]);
+});
+
 test("losing focus while dragging cannot strand the cursor layer", () => {
   const state = { active: true };
   const { pointer, draw, overlays } = bar(undefined, undefined, state);
@@ -366,6 +400,56 @@ test("split headers use the terminal background, not the top-bar chrome", () => 
   state.panes[1].program_background = "#191820";
   draw();
   assert.equal(nodes.get("split-header").styles.bg, "#191820");
+});
+
+function splitBar() {
+  const state = sideViews(), writes = [];
+  let now = 10000;
+  state.props = { dock: { space: "s", tab: "a", terminal: "t2" } };
+  state.dock = {
+    Date: { now: () => now },
+    changeDock: async (spec, edge) => writes.push([spec.terminal, edge]),
+  };
+  return { ...bar(undefined, undefined, state), writes, advance(ms) { now += ms; } };
+}
+
+test("clicking the split header focuses it, then removes only the split within three seconds", async () => {
+  const { click, ran, draw, nodes, advance, writes, tick } = splitBar();
+  click("split-header");
+  draw();
+  assert.deepEqual(ran, [["pane.focus", { terminal: "t2" }]]);
+  assert.deepEqual(writes, []);
+  assert.equal(nodes.get("dismiss-hint").styles.child, "Click again to remove split");
+  assert.equal(nodes.get("dismiss-hint").styles.text_color, "#f75464");
+  assert.equal(nodes.get("split-header").styles.bg, "#2d1f22");
+  advance(2999);
+  click("split-header");
+  await tick();
+  assert.deepEqual(writes, [["t2", null]]);
+  assert.equal(ran.length, 1);
+  assert.ok(!nodes.has("dismiss-hint"));
+});
+
+test("a late click starts a new three-second window, even if the timer has not run", async () => {
+  const { click, draw, nodes, advance, writes, tick } = splitBar();
+  click("split-header");
+  advance(3001);
+  click("split-header");
+  draw();
+  assert.ok(nodes.has("dismiss-hint"));
+  advance(3000);
+  await tick();
+  assert.ok(!nodes.has("dismiss-hint"));
+  assert.equal(nodes.get("split-header").styles.bg, "#191a1c");
+  assert.deepEqual(writes, []);
+});
+
+test("the split header × still removes the split immediately without focusing it", async () => {
+  const { click, ran, writes, tick } = splitBar();
+  click("undock");
+  await tick();
+  assert.deepEqual(writes, [["t2", null]]);
+  assert.deepEqual(ran, []);
 });
 
 test("dragging across tabs previews the insertion edge and moves only on release", () => {

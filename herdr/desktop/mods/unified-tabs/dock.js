@@ -13,17 +13,21 @@ export function dockSource(space, owner, tab) {
 
 // The top bar spans the work area, excluding the left sidebar. Its window
 // mouse events use pixels, whereas the panel and margins use layout units.
-export function dockTarget(e, height, zoom, panel, margin = 0) {
+export function dockTarget(e, height, zoom, panel, margin = 0, occupied = false) {
   if (!e.local_position || !e.bounds) return null;
   const { x, y } = e.local_position, bar = e.bounds;
   const right = bar.width - (panel + 8) * zoom, bottom = height - bar.y - 8 * zoom;
   if (x < margin * zoom || x > right || y < bar.height || y > bottom) return null;
-  const dx = right - x, dy = bottom - y;
-  if (Math.min(dx, dy) > 96 * zoom) return null;
 
   // The overlay starts at the window origin and draws in layout units.
   const left = bar.x / zoom + margin, top = (bar.y + bar.height) / zoom;
   const w = right / zoom - margin, h = (bottom - bar.height) / zoom;
+  if (occupied) return { edge: "blocked", box: { left, top, width: w, height: h } };
+
+  const dx = right - x, dy = bottom - y;
+  // Leave the middle clear even when the workspace is short or narrow.
+  const depth = Math.min(324, (dx <= dy ? w : h) * 0.3);
+  if (Math.min(dx, dy) > depth * zoom) return null;
   if (dx <= dy && w >= 520)
     return { edge: "right", box: { left: left + w / 2, top, width: w / 2, height: h } };
   if (dy < dx && h >= 320)

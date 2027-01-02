@@ -105,10 +105,46 @@ test("the preview covers the destination half, excluding the sidebar, panel and 
   assert.deepEqual({ ...target(830, 1440).box }, { left: 200, top: 406, width: 812, height: 350 });
 });
 
+test("an occupied workspace rejects drops across both halves, but not over sidebars or the tab bar", () => {
+  const { dock } = setup();
+  const bounds = { x: 400, y: 20, width: 2000, height: 92 };
+  const target = (x, y) => dock.dockTarget({ local_position: { x, y }, bounds }, 1528, 2, 180, 8, true);
+  for (const [x, y] of [[25, 100], [830, 700], [1590, 500], [830, 1440]]) {
+    const drop = target(x, y);
+    assert.equal(drop.edge, "blocked");
+    assert.deepEqual({ ...drop.box }, { left: 208, top: 56, width: 804, height: 700 });
+  }
+  for (const [x, y] of [[8, 100], [500, 50], [1700, 300], [500, 1500]]) assert.equal(target(x, y), null);
+});
+
+test("the wider drop zones scale with zoom and leave the middle of small windows clear", () => {
+  const { dock } = setup();
+  const bounds = { x: 0, y: 0, width: 1616, height: 100 };
+  const target = (x, y) => dock.dockTarget({ local_position: { x, y }, bounds }, 756, 2, 0);
+  assert.equal(target(1120, 200).edge, "right");
+  assert.equal(target(1119, 200), null);
+  assert.equal(target(800, 500), null);
+  assert.equal(target(800, 550).edge, "down");
+});
+
+test("large workspaces allow drops up to 324px from either edge", () => {
+  const { dock } = setup();
+  const bounds = { x: 0, y: 0, width: 1208, height: 50 };
+  const zone = (x, y) => dock.dockTarget({ local_position: { x, y }, bounds }, 1258, 1, 0)?.edge ?? null;
+  assert.equal(zone(876, 500), "right");
+  assert.equal(zone(875, 500), null);
+  assert.equal(zone(500, 926), "down");
+  assert.equal(zone(500, 925), null);
+});
+
 test("release at the workspace edge, not over panels, the bar, centre or outside", () => {
   const { dock } = setup();
   const zone = (x, y) => dock.dockTarget({ local_position: { x, y }, bounds: { width: 1200, height: 50, x: 0, y: 0 } }, 858, 1, 180)?.edge ?? null;
   assert.equal(zone(990, 300), "right");
   assert.equal(zone(520, 820), "down");
+  assert.equal(zone(709, 300), "right");
+  assert.equal(zone(520, 610), "down");
+  assert.equal(zone(708, 300), null);
+  assert.equal(zone(520, 609), null);
   for (const [x, y] of [[520, 30], [1100, 500], [520, 450], [-1, 50], [520, 860]]) assert.equal(zone(x, y), null);
 });

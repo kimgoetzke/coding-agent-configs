@@ -9,6 +9,7 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+const DISMISS_WINDOW_MS = 3000;
 const PANEL_PAD = 5;
 const VIEW_TOOL_GAP = 6;
 const VIEW_TOOLS_WIDTH = 2 * 28 + VIEW_TOOL_GAP + 13; // Divider with 6px either side.
@@ -178,11 +179,13 @@ export default class Tabs extends View {
   // A mod can only draw outside its own block through an overlay. The tab
   // row still observes the drag, including the release over a terminal.
   dragLayer(t) {
-    const box = this.preview.box;
+    const { box, blocked } = this.preview;
+    const colour = blocked ? t.ansi1 : t.accent;
     return div().id("drag-layer").relative().size_full().cursor_grabbing()
-      .when(box, el => el.child(div().id("dock-preview").absolute().cursor_grabbing()
+      .when(box, el => el.child(div().id("dock-preview").absolute()
+        .when(blocked, el => el.cursor_not_allowed()).when(!blocked, el => el.cursor_grabbing())
         .left(box.left).top(box.top).w(box.width).h(box.height)
-        .rounded(9).border(2).border_color(t.accent + "b0").bg(t.accent + "26")));
+        .rounded(9).border(2).border_color(colour + "b0").bg(colour + "26")));
   }
 
   cancelDrag(cx) {
@@ -194,11 +197,12 @@ export default class Tabs extends View {
 
   dropEdge(drag, e) {
     if (!drag?.moving || drag.group !== "tabs" || !e.bounds || !(e.local_position?.y > e.bounds.height)
-        || this.pair || drag.owner !== this.selected || this.writingDock) return null;
+        || drag.owner !== this.selected || this.writingDock) return null;
     const root = layout(), panel = findNode(root, "panel"), margin = findNode(root, "sheet-left-margin");
     const target = dockTarget(e, globalThis.window.viewport_size().height, settings().zoom,
-      panel && !panel.hidden ? panel.size?.px ?? 368 : 0, margin && !margin.hidden ? margin.size?.px ?? 8 : 0);
-    if (!target) return null;
+      panel && !panel.hidden ? panel.size?.px ?? 368 : 0, margin && !margin.hidden ? margin.size?.px ?? 8 : 0,
+      Boolean(this.pair));
+    if (!target || this.pair) return target;
     const spec = dockSource(drag.space, drag.owner, drag.id);
     return spec ? { spec, ...target } : null;
   }
@@ -218,14 +222,36 @@ export default class Tabs extends View {
     const source = spaces().find(s => s.id === spec.space)?.tabs.find(tab => tab.id === spec.tab);
     const lead = panes().find(p => p.tab === spec.tab && p.terminal === spec.terminal);
     const active = focused()?.pane === null && focused()?.terminal === spec.terminal;
-    return h_flex().id("split-header").size_full().items_center().px(14).gap(8).bg(lead?.program_background ?? t.background)
-      .text_color(active ? t.foreground : t.muted).text_size(12.5)
+    const confirming = this.dismissUntil > Date.now();
+    const background = lead?.program_background ?? t.background;
+    const dismiss = cx => {
+      this.dismissTimer?.cancel();
+      this.dismissUntil = 0;
+      this.updateDock(spec, null, cx);
+    };
+    return h_flex().id("split-header").size_full().items_center().px(14).gap(8)
+      .bg(confirming ? mix(background, t.ansi1, 0.09) : background)
+      .text_color(active ? t.foreground : t.muted).text_size(12.5).cursor_pointer()
+      .on_click((_e, cx) => {
+        if (this.writingDock) return;
+        const now = Date.now();
+        if (now < this.dismissUntil) return dismiss(cx);
+        if (lead) run("pane.focus", { terminal: spec.terminal });
+        this.dismissTimer?.cancel();
+        this.dismissUntil = now + DISMISS_WINDOW_MS;
+        this.dismissTimer = cx.timer.after(DISMISS_WINDOW_MS, cx => {
+          this.dismissUntil = 0;
+          cx.notify();
+        });
+        cx.notify();
+      })
       .child(svg("mods/workspace-chrome/terminal.svg").size(14))
-      .child(div().flex_1().min_w(0).truncate().child(source ? label(source, lead) : "Split unavailable")
-        .on_click(() => { if (lead) run("pane.focus", { terminal: spec.terminal }); }))
+      .child(div().flex_1().min_w(0).truncate().child(source ? label(source, lead) : "Split unavailable"))
+      .when(confirming, el => el.child(div().id("dismiss-hint").flex_none()
+        .text_size(12).text_color(t.ansi1).child("Click again to remove split")))
       .child(div().id("undock").size(22).rounded(5).flex().items_center().justify_center()
         .hover(s => s.bg(t.hover)).tooltip("Remove split and keep both tabs").accessibility_label("Remove split")
-        .on_click((_e, cx) => this.updateDock(spec, null, cx)).child(svg("mods/pane/close.svg").size(13)));
+        .on_click((_e, cx) => { cx.stop_propagation(); dismiss(cx); }).child(svg("mods/pane/close.svg").size(13)));
   }
 
   follow(e, cx) {
@@ -242,7 +268,7 @@ export default class Tabs extends View {
     if (this.layer && (!below || d.drop?.edge !== drop?.edge)) this.closeLayer();
     if (below && !this.layer) {
       this.layer = openOverlay({ mod: "unified-tabs", kind: "window", frame: "none", width: 1, height: 1,
-        props: { preview: { box: drop?.box ?? null } } });
+        props: { preview: { box: drop?.box ?? null, blocked: drop?.edge === "blocked" } } });
     }
     d.drop = drop;
   }
@@ -698,8 +724,9 @@ export default class Tabs extends View {
       })
       .on_window_mouse_move((e, cx) => this.follow(e, cx))
       .on_window_mouse_up("left", (e, cx) => {
-        const drop = this.drag?.drop && this.dropEdge(this.drag, e);
-        if (drop && drop.edge === this.drag.drop.edge && drop.spec.terminal === this.drag.drop.spec.terminal) {
+        const previous = this.drag?.drop;
+        const drop = previous?.spec && this.dropEdge(this.drag, e);
+        if (drop?.spec && drop.edge === previous.edge && drop.spec.terminal === previous.spec.terminal) {
           this.cancelDrag(cx);
           this.updateDock(drop.spec, drop.edge, cx);
           return;
