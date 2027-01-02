@@ -1,0 +1,11 @@
+Herdr Power Tools
+Copyright 2026 Stefano Ginella
+
+Git Diff and tests/mod-view.mjs from
+https://github.com/stefanoginella/herdr-powertools/tree/044d10d6dd30eca6675072d926757368a66eaf01
+(packages/git-diff/mods/git-diff and docs/tests/mod-view.mjs).
+Apache License 2.0 (LICENSE). Modified for Prism syntax highlighting and local tests.
+
+PrismJS 1.30.0 (prism.js)
+Copyright (c) 2012 Lea Verou
+MIT licence (LICENSE-Prism).

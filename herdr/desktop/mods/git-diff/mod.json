@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Diff",
+  "focusable": true,
+  "palette": [
+    { "title": "Git Diff: Toggle line wrap", "command": "git-diff.wrap", "words": "wrap long lines diff" },
+    { "title": "Git Diff: Toggle file or commit list", "command": "git-diff.toggle-list", "words": "show hide sidebar changed files history commits" }
+  ]
+}
