@@ -91,7 +91,7 @@ function read(file) {
 
 function load(h, file, name) {
   if (!h.kitLoaded) {
-    vm.runInContext(read("settings.js") + read("defaults.js") + read("views/find-node.js") + read("views/ui.js"), h.context);
+    vm.runInContext(read("settings.js") + read("defaults.js") + read("views/find-node.js") + read("views/ide.js") + read("views/ui.js"), h.context);
     h.kitLoaded = true;
   }
   const source = read(file);
@@ -405,6 +405,17 @@ test("the footer is one line of icons that still reaches Settings and Add machin
   h.live.updateReady = true;
   assert.equal(find(footer.render(), "settings").nodes.length, 2, "a ready update adds its dot");
   assert.ok(!find(tree, "mod-settings"), "no Better Config, no button");
+});
+
+test("the IDE settings button needs the mod but no configured IDE", async () => {
+  const h = harness("footer");
+  h.live.files = { "/app/mods/ide-integration/mod.json": "{}" };
+  const footer = load(h, "views/footer.js", "Footer");
+  footer.init({}, cx);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  find(footer.render(), "ide-settings").handlers.click({}, cx);
+  assert.equal(h.commands[0].name, "mod.open");
+  assert.equal(h.commands[0].args.name, "ide-integration");
 });
 
 test("Mod settings sits after Settings and opens Better Config, when it's installed", async () => {

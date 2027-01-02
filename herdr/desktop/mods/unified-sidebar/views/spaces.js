@@ -20,6 +20,7 @@ import {
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
 import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
+import { hasIDEIntegration, ideNames, idePopup } from "./ide.js";
 import { loadSettings, duration } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
 import { findNode } from "./find-node.js";
@@ -72,7 +73,6 @@ export class Spaces {
   init(_props, cx) {
     this.prObserver = new PRStatusObserver();
     this.settings = DEFAULT_SETTINGS;
-    this.applySettings(cx);
     // Repository caches are keyed by [machine, folder], so equal paths on
     // different machines cannot share Git or PR state. null means not a repo.
     this.git = Object.create(null);
@@ -117,6 +117,7 @@ export class Spaces {
     }
     // A check loads the mod once and nothing more: no helpers, no timers, no Git.
     if (checking()) return;
+    this.applySettings(cx);
     this.refreshMachines(cx);
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
     // A Git read runs on another machine a process there: only when its answer
@@ -129,6 +130,7 @@ export class Spaces {
     cx.spawn(async (cx) => {
       const { settings, problems } = await loadSettings("unified-sidebar", DEFAULT_SETTINGS);
       this.settings = settings;
+      this.hasIDE = await hasIDEIntegration();
       for (const problem of problems) console.warn(`unified-sidebar mod.json settings: ${problem}`);
       cx.notify();
     });
@@ -365,6 +367,11 @@ export class Spaces {
   }
 
   menu(w) {
+    if (!w.machine && ideNames(this.hasIDE).length) {
+      const ps = panes(), cwd = spaceFolder(w, ps);
+      const git = this.git[checkoutKey(w, ps)];
+      if (cwd) return idePopup(cwd, { space: w.id, checkout: git ? (git.linked ? "linked" : "main") : null });
+    }
     // A popup is as tall as its items; height is only the most.
     openOverlay({
       mod: "menu",

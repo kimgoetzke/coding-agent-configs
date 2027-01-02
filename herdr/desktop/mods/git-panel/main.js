@@ -19,8 +19,8 @@
 // The panel reads only while it is on screen (shows()), and writes only what ops.js lists.
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, InputState, ScrollHandle, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, keys, window as app } from "herdr";
+import { v_flex, h_flex, Popover, TextareaState, Textarea, InputState, ScrollHandle, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { spaces, panes, focused, exec, appHome, readTextFile, watchFolder, theme, settings, props, openOverlay, nextCommand, run, shared, setShared, layout, checking, keys, window as app } from "herdr";
 import Menu, { any, height } from "./menu.js";
 import Naming from "./naming.js";
 import BranchPicker, { missingUpstreamBadge } from "./review-base.js";
@@ -48,6 +48,7 @@ const over = new Set();
 // from Herdr is not answered (takeKeys()). The copies share this too.
 let passedAt = 0;
 const PASS_FOR = 500;
+const IDE_FOOTER = 40;
 const ICON = (name) => `mods/${MOD}/${name}.svg`;
 const CHROME = (name) => `mods/workspace-chrome/${name}.svg`;
 
@@ -226,6 +227,7 @@ export default class GitPanel extends View {
     // The files of the lower half have a focus handle of their own, apart from the graph and Refs.
     // They are in one of two lists: what is not committed, or what a commit, a stash or a comparison has.
     this.filesHandle = cx.focus_handle();
+    this.ideFocus = cx.focus_handle();
     this.lists = {
       refs: new Rows(this.handle, ScrollHandle.new()),
       work: new Rows(this.filesHandle, ScrollHandle.new()),
@@ -276,6 +278,13 @@ export default class GitPanel extends View {
     if (typeof p?.hot === "string") this.hot = p.hot;
     if (checking()) return;
     bindCommit(cx);
+    // Preferences survive an uninstall. Only offer actions if the mod is present.
+    cx.spawn(async cx => {
+      try {
+        this.hasIDE = (await readTextFile(`${appHome()}/mods/ide-integration/mod.json`)) != null;
+        if (this.hasIDE) cx.notify();
+      } catch { /* optional mod */ }
+    });
     this.checkWriters(cx);
     cx.timer.every(TICK, (cx) => this.tick(cx));
     cx.spawn(async (cx) => {
@@ -354,6 +363,7 @@ export default class GitPanel extends View {
 
   // Nothing is known about the repository shown: another one is, or none.
   reset() {
+    this.ideMenuRoot = null;
     this.context = null; this.root = null; this.on = null; this.common = null; this.state = null;
     this.status = git.parseStatus(""); this.heads = []; this.remotes = []; this.tags = []; this.stashes = []; this.remoteNames = [];
     // The branches whose commits are all in HEAD.
@@ -1990,6 +2000,51 @@ export default class GitPanel extends View {
         .child("Separate lines of history: what only the first commit has shows as removed.")));
   }
 
+  ideEditors() {
+    if (!this.root || this.on || !this.hasIDE) return [];
+    const entries = shared("ide-integration.v1");
+    return Array.isArray(entries)
+      ? entries.filter(e => e?.enabled === true && typeof e.name === "string" && e.name && e.executable && Array.isArray(e.args))
+      : [];
+  }
+
+  ideFooter(t, editors) {
+    const root = this.root, label = `Open in ${editors[0].name}`;
+    const open = i => {
+      this.ideMenuRoot = null;
+      if (root !== this.root || this.on || !editors[i]) return;
+      openOverlay({ mod: "ide-integration", kind: "popup", width: 240, height: 48,
+        props: { target: { root }, editor: editors[i].name } });
+    };
+    const bar = h_flex().id("git-ide-footer").h(IDE_FOOTER).flex_none().px(10).gap(4).items_center().border_t(1).border_color(t.border)
+      .child(C.button(t, "git-ide", div().min_w(0).truncate().child(label), () => open(0),
+        { place: "panel", icon: ICON("open"), name: label, tip: `${label}: ${root}` }).flex_1().min_w(0));
+    if (editors.length === 1) return bar;
+
+    const shown = this.ideMenuRoot === root;
+    const picker = Popover.new("git-ide-picker").anchor("bottom_right").open(shown).track_focus(this.ideFocus)
+      .on_open_change((on, cx) => {
+        this.ideMenuRoot = on ? root : null;
+        this.ideAt = 0;
+        cx.notify();
+      })
+      .trigger(C.icon(t, "git-ide-choose", ICON("chevron-up"), "Choose IDE", null, { open: shown }));
+    if (shown) {
+      const items = editors.map((e, i) => [i, e.name]);
+      picker.content(C.choices(t, "git-ide-options", items, 0, open, { at: this.ideAt })
+        .w(220).max_h(320).overflow_y_scrollbar().track_focus(this.ideFocus)
+        .on_key_down((e, cx) => {
+          if (e.key === "escape") this.ideMenuRoot = null;
+          else if (e.key === "enter") open(this.ideAt);
+          else if (e.key === "up" || e.key === "down") this.ideAt = (this.ideAt + (e.key === "up" ? -1 : 1) + items.length) % items.length;
+          else return;
+          cx.stop_propagation();
+          cx.notify();
+        }));
+    }
+    return bar.child(picker);
+  }
+
   // The lower half's height, from `split`: before it was ever dragged, 42% of the panel
   // between 170 and 460 px, as it always was.
   lower(tall) {
@@ -2054,7 +2109,9 @@ export default class GitPanel extends View {
     });
     const t = theme();
     // The size comes in the window's pixels: at a zoom, more of them than the panel's own.
-    const zoom = Number(settings()?.zoom) || 1, tall = (this.size?.height ?? 700) / zoom;
+    const zoom = Number(settings()?.zoom) || 1;
+    const editors = this.ideEditors();
+    const tall = Math.max(1, (this.size?.height ?? 700) / zoom - (editors.length ? IDE_FOOTER : 0));
     const lower = this.lower(tall);
     // Bare in the sheet, as Herdr's own Changes: no frame of its own, a 32 px header with no
     // line. A window (`props().overlay`, a pinned folder) is never in the sheet; `props().bare`
@@ -2095,6 +2152,7 @@ export default class GitPanel extends View {
         .child(div().flex_none().relative().h(lower).border_t(1).border_color(this.dragging ? t.accent : t.border)
           .child(under)
           .child(this.splitter(t, lower))));
+    if (editors.length) el.child(this.ideFooter(t, editors));
     const tasks = this.tasks;
     this.tasks = [];
     for (const body of tasks) this.after(cx, body);

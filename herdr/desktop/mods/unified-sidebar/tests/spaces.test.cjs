@@ -124,6 +124,7 @@ function harness(stored = {}, options = {}) {
     "git/pr-status.js",
     "git/checkouts.js",
     "views/find-node.js",
+    "views/ide.js",
     "views/ui.js",
     "views/spaces.js",
   ]) {
@@ -588,6 +589,7 @@ test("package is standalone with local icons and no layout or helper dependency"
     "views/spaces.js",
     "views/agents.js",
     "views/footer.js",
+    "views/ide.js",
     "views/panel-toggle.js",
     "views/ui.js",
   ]
@@ -597,9 +599,10 @@ test("package is standalone with local icons and no layout or helper dependency"
     source,
     /mods\/(?:pull-requests|workspace-chrome|factory-spaces)|herdr-pr/,
   );
-  // The one look outside its folder: whether Better Config is installed, to show its button.
-  assert.deepEqual(source.match(/appHome\(\)[^`]*/g), ["appHome()}/mods/better-config/mod.json"]);
-  const imports = [...source.replace("appHome()}/mods/better-config/mod.json", "").matchAll(/mods\/([^/]+)\//g)];
+  // Only optional mod manifests may be read outside the sidebar.
+  const manifests = ["appHome()}/mods/better-config/mod.json", "appHome()}/mods/ide-integration/mod.json"];
+  assert.deepEqual(source.match(/appHome\(\)[^`]*/g), manifests);
+  const imports = [...manifests.reduce((s, path) => s.replace(path, ""), source).matchAll(/mods\/([^/]+)\//g)];
   assert.ok(imports.every((match) => match[1] === "unified-sidebar"));
   for (const icon of [
     "branch",

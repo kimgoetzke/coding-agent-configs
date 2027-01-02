@@ -4,11 +4,17 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { theme, run, updates, readTextFile, appHome } from "herdr";
+import { hasIDEIntegration } from "./ide.js";
 import { Icon, SIZE } from "./ui.js";
 
 export class Footer {
   init(_given, cx) {
     this.hasConfig = false;
+    hasIDEIntegration().then(installed => {
+      if (!installed) return;
+      this.hasIDE = true;
+      cx?.notify();
+    });
     // shortcut: checked once, so installing Better Config shows the button after the next reload.
     readTextFile(`${appHome()}/mods/better-config/mod.json`)
       .then((raw) => {
@@ -61,6 +67,11 @@ export class Footer {
           ]),
         ),
       )
+      .when(this.hasIDE, el => el.child(
+        this.button("ide-settings", "Configure IDEs", () => run("mod.open", { name: "ide-integration" }), t, [
+          Icon("monitor"),
+        ]),
+      ))
       // The gap that puts Add machine at the right end of the line.
       .child(div().flex_1())
       .child(

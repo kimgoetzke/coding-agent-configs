@@ -19,6 +19,7 @@ import {
   layout,
 } from "herdr";
 import { findNode } from "./find-node.js";
+import { hasIDEIntegration, ideNames, idePopup } from "./ide.js";
 import { moveAgent } from "./move.js";
 import { loadSettings } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
@@ -199,6 +200,7 @@ export class Agents {
     cx.spawn(async (cx) => {
       const { settings } = await loadSettings("unified-sidebar", DEFAULT_SETTINGS);
       this.nameBy = settings.agent_name;
+      this.hasIDE = await hasIDEIntegration();
       cx.notify();
     });
   }
@@ -536,6 +538,7 @@ export class Agents {
       all,
       sp,
       allPanes,
+      editors: ideNames(this.hasIDE),
       panesByTab,
       childrenByParent,
       model: shown,
@@ -740,6 +743,8 @@ export class Agents {
       this.menuPane = null;
       cx.notify();
     };
+    const cwd = source && !source.machine && !a.address.includes("/")
+      && view.allPanes.find(p => p.pane === a.pane && p.terminal === a.address)?.cwd;
     const body = v_flex()
       .id(`move-${a.address}`)
       .w(236).max_h(320).p(5).rounded(8).border_1().border_color(t.border)
@@ -751,6 +756,17 @@ export class Agents {
         cx.stop_propagation();
         dismiss(cx);
       })
+      .children((cwd ? view.editors : []).map((editor, i) => MenuOption({
+        id: `ide-${a.address}-${i}`,
+        icon: "monitor",
+        label: `Open in ${editor}`,
+        onClick: cx => {
+          cx.stop_propagation();
+          if (this.menuPane !== a.pane) return;
+          dismiss(cx);
+          idePopup(cwd, { editor });
+        },
+      })))
       .when(a.status === "idle" || marked, (el) => el.child(MenuOption({
         id: `review-${a.address}`,
         icon: "check",
@@ -854,6 +870,11 @@ export class Agents {
       .items_center()
       .gap(9)
       .when(lit, (el) => el.bg(t.selected))
+      .when(Boolean(view?.editors?.length && l?.cwd && !w.machine && !l.terminal.includes("/")), el =>
+        el.on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          idePopup(l.cwd);
+        }))
       .cursor_pointer()
       .hover((s) => s.bg(t.hover))
       .on_click(() => {

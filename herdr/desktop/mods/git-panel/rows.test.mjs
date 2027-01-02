@@ -152,7 +152,7 @@ function canvas() {
     const el = new Proxy({}, { get: (_, method) => (...args) => {
       if (method === "when") { if (args[0]) args[1](el); }
       else if (method === "id") drawn.set(node.id = args[0], node);
-      else if (["bg", "hover", "tooltip", "on_click", "on_hover", "on_key_down", "on_mouse_down_out", "on_key_up", "track_focus", "label"].includes(method)) node[method] = args[0];
+      else if (["bg", "hover", "tooltip", "anchor", "on_open_change", "on_click", "on_hover", "on_key_down", "on_mouse_down_out", "on_key_up", "track_focus", "label"].includes(method)) node[method] = args[0];
       return el;
     } });
     return el;
@@ -162,12 +162,13 @@ function canvas() {
     if (kind === "listStop") { stops.push(args[0]); return args[0]; }
     const el = element();
     if (kind === "heading") el.id(args[1]).on_click(args[4]?.fold);
-    if (kind === "button") el.id(args[1]).label(args[2]);
+    if (kind === "button") el.id(args[1]).label(args[2]).on_click(args[3]);
+    if (kind === "choices") args[2].forEach(([value]) => element().id(args[1] + "-" + value).on_click(cx => args[4](value, cx)));
     if (kind === "icon") el.id(args[1]).on_click(args[4]);
     return el;
   } });
   return { drawn, colors, stops, host: { div: element, h_flex: element, v_flex: element, svg: element, settings: () => ({}), theme: () => colors,
-    Scrollbar: { vertical: element }, v_virtual_list: element, Textarea: { new: element }, app: () => ({ platform: "macos", active: true }), C, git, Rows, sections: refs.sections, isFolded: refs.isFolded } };
+    Popover: { new: id => element().id(id) }, Scrollbar: { vertical: element }, v_virtual_list: element, Textarea: { new: element }, app: () => ({ platform: "macos", active: true }), C, git, Rows, sections: refs.sections, isFolded: refs.isFolded } };
 }
 
 // The panel as it stands after reading a repository with `commits`, the first one HEAD's.
@@ -186,6 +187,42 @@ function panel(host = {}, more = {}) {
   p.load = (commit) => loaded.push(commit);
   return { p, cx: { ...cx, stop_propagation() {} }, ran, loaded, upper, files, ...kit };
 }
+
+test("IDE footer opens the panel checkout in Graph and Refs, and disappears when unavailable", () => {
+  const entries = [], opened = [];
+  const { p, cx, drawn, host } = panel({
+    checking: () => true, keys: () => [], props: () => ({ bare: true }), ops: { waiting: () => false },
+    shared: key => key === "ide-integration.v1" ? entries : null, openOverlay: o => opened.push(o),
+  }, { split: null, shows: () => false, watchKeys() {} });
+  p.head = p.graph = p.refs = p.detail = host.div;
+  const draw = () => { drawn.clear(); p.draw(cx); return drawn.get("git-ide"); };
+  const editor = name => ({ name, enabled: true, executable: name, args: [] });
+  entries.push(editor("IDEA"));
+  assert.equal(draw(), undefined, "uninstalled, with stale settings");
+  p.hasIDE = true;
+  assert.ok(draw());
+  assert.ok(!drawn.has("git-ide-choose"));
+  drawn.get("git-ide").on_click(cx);
+  assert.equal(opened[0].props.target.root, "/repo");
+  assert.equal(opened[0].props.editor, "IDEA");
+  p.view = "refs";
+  p.root = "/repo/nested";
+  entries.push(editor("Zed"));
+  assert.ok(draw());
+  const picker = drawn.get("git-ide-picker");
+  assert.equal(picker?.anchor, "bottom_right");
+  picker.on_open_change(true, cx);
+  draw();
+  drawn.get("git-ide-options-1").on_click(cx);
+  assert.equal(opened[1].mod, "ide-integration");
+  assert.equal(opened[1].props.target.root, "/repo/nested");
+  assert.equal(opened[1].props.editor, "Zed");
+  p.on = "remote";
+  assert.equal(draw(), undefined);
+  p.on = null;
+  entries.forEach(e => e.enabled = false);
+  assert.equal(draw(), undefined);
+});
 
 test("Up and Down in the graph select the next commit, as a click does", () => {
   const { p, cx, loaded, upper } = panel();

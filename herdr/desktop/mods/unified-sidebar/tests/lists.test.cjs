@@ -41,7 +41,7 @@ function element() {
   return proxy;
 }
 
-async function harness({ settings = {}, tab = null, panes = [], sharedValues = {} } = {}) {
+async function harness({ settings = {}, tab = null, panes = [], sharedValues = {}, installed = false } = {}) {
   const pending = [];
   const stored = { "lists.tab": tab };
   const ran = [];
@@ -92,12 +92,12 @@ async function harness({ settings = {}, tab = null, panes = [], sharedValues = {
     watchFolder: async () => { throw Error("No watcher in tests"); },
     exec: async () => ({ code: 1, stdout: "" }),
     appHome: () => "/app",
-    readTextFile: async () => JSON.stringify({ settings }),
+    readTextFile: async file => file.endsWith("/ide-integration/mod.json") ? (installed ? "{}" : null) : JSON.stringify({ settings }),
     localStorage: { getItem: (k) => stored[k] ?? null, setItem: (k, v) => (stored[k] = v) },
   };
   vm.createContext(context);
   // Each file in its own scope, as a module is; its exports become globals for the next.
-  for (const file of ["settings.js", "defaults.js", "git/pr-status.js", "git/checkouts.js", "views/find-node.js", "views/ui.js", "views/spaces.js", "views/move.js", "views/agents.js", "views/lists.js"]) {
+  for (const file of ["settings.js", "defaults.js", "git/pr-status.js", "git/checkouts.js", "views/find-node.js", "views/ide.js", "views/ui.js", "views/spaces.js", "views/move.js", "views/agents.js", "views/lists.js"]) {
     const source = fs.readFileSync(path.join(runtime, file), "utf8").replace(/^import\s+[\s\S]*?;\n/gm, "");
     const names = [...source.matchAll(/^export (?:async )?(?:class|function|const) (\w+)/gm)].map((m) => m[1]);
     vm.runInContext(`Object.assign(globalThis, (() => { ${source.replaceAll("export ", "")}\nreturn { ${names.join(", ")} }; })());`, context);
@@ -350,6 +350,50 @@ test("right-clicking an agent offers only other spaces on its machine", async ()
   assert.equal(find(menu, "move-to-shop"), undefined);
   assert.equal(find(menu, "move-to-remote/work"), undefined);
   assert.deepEqual(ran, []);
+});
+
+test("Open in IDE follows the clicked agent, terminal or space, not the focused pane", async () => {
+  const panes = [
+    { tab: "b", pane: "p-t3", terminal: "t3", focused: true, cwd: "/main" },
+    { tab: "a", pane: "p-t1", terminal: "t1", cwd: "/linked/src" },
+    { tab: "d", pane: "p-t4", terminal: "t4", cwd: "/another" },
+  ];
+  const sharedValues = {};
+  const { mod, cx, context, ran, spaces } = await harness({ tab: "unified", panes, installed: true, sharedValues });
+  const overlays = [];
+  context.openOverlay = o => overlays.push(o);
+  const right = id => find(mod.render(), id).handlers.right({}, cx);
+  assert.ok(!find(mod.render(), "tab-d").handlers.right);
+  sharedValues["ide-integration.v1"] = ["IDEA", "Zed"].map(name => ({ name, executable: name, enabled: true, args: [] }));
+  right("ag-t1");
+  const menu = find(mod.render(), "move-t1");
+  assert.match(text(menu), /Open in IDEA.*Open in Zed.*Mark as done.*Move to space/);
+  find(menu, "ide-t1-1").handlers.click({}, cx);
+  right("tab-d");
+  mod.spaces.git[JSON.stringify([null, "/main"])] = { linked: true, repo: "[null, \"/main/.git\"]" };
+  right("card-header-shop");
+  assert.deepEqual(overlays.map(o => [o.mod, o.props.target.cwd, o.props.editor, o.props.checkout]), [
+    ["ide-integration", "/linked/src", "Zed", undefined],
+    ["ide-integration", "/another", undefined, undefined],
+    ["ide-integration", "/main", undefined, "linked"],
+  ]);
+  assert.deepEqual(ran, []);
+  spaces[0].machine = "remote";
+  assert.ok(!find(mod.render(), "tab-d").handlers.right);
+  right("card-header-shop");
+  assert.equal(overlays.at(-1).mod, "menu");
+});
+
+test("stale shared preferences cannot enable sidebar actions without the mod", async () => {
+  const { mod, cx, context } = await harness({ tab: "unified",
+    panes: [{ tab: "d", pane: "p-t4", terminal: "t4", cwd: "/repo" }],
+    sharedValues: { "ide-integration.v1": [{ name: "IDEA", executable: "idea", enabled: true, args: [] }] } });
+  const drawn = mod.render();
+  assert.ok(!find(drawn, "tab-d").handlers.right);
+  let menu;
+  context.openOverlay = o => { menu = o.mod; };
+  find(drawn, "card-header-shop").handlers.right({}, cx);
+  assert.equal(menu, "menu");
 });
 
 function reviewOption(h, address = "t1") {

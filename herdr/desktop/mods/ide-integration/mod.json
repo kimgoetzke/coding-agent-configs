@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "IDE integrations",
+  "overlay": { "kind": "dialog", "width": 560 },
+  "palette": [
+    {
+      "title": "Configure IDEs",
+      "command": "mod.open",
+      "args": { "name": "ide-integration" },
+      "words": "settings editor project worktree"
+    }
+  ]
+}
