@@ -1,13 +1,29 @@
 // Modified from Herdr's sheet-tabs mod 0.1.21 (see NOTICE).
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, focused, exec, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+const PANEL_PAD = 5;
+const PANELS = {
+  files: { label: "Files", icon: "mods/files/file.svg", width: 64 },
+  changes: { label: "Changes", icon: "mods/changes/changes.svg", width: 86 },
+  prs: { label: "PRs", icon: "mods/pr-panel/icons/pull-request.svg", width: 62 },
+  branches: { label: "Branches", icon: "mods/branches-panel/icons/git-branch.svg", width: 92 },
+};
+
+function panelOrder() {
+  const ids = Object.keys(PANELS);
+  try {
+    const saved = JSON.parse(localStorage.getItem("panel-order"));
+    if (Array.isArray(saved)) return [...new Set([...saved.filter(id => ids.includes(id)), ...ids])];
+  } catch {}
+  return ids;
+}
 
 // A tab Herdr named (unnamed, or after its program) follows its agent's live
 // title, as the agents list does; a name the person gave stays.
@@ -58,12 +74,87 @@ export default class Tabs extends View {
       this.menu.focus.focus();
       return;
     }
-    this.pressed = null;
+    this.drag = null;
+    this.panelOrder = panelOrder();
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     this.shown = [];
     this.widths = new Map();
+    this.lastTerminal = new Map();
     this.edges = { left: [], right: [] };
+  }
+
+  cancelDrag(cx) {
+    if (!this.drag) return;
+    this.drag = null;
+    cx.notify();
+  }
+
+  follow(e, cx) {
+    const d = this.drag;
+    if (!d) return;
+    if (e.pressed_button !== "left") return this.cancelDrag(cx);
+    if (!d.moving && Math.hypot(e.position.x - d.x, e.position.y - d.y) >= 4 * settings().zoom) {
+      d.moving = true;
+      cx.notify();
+    }
+  }
+
+  // Full-height slots include the padding between controls. The pointer's
+  // half of the slot determines which edge will receive the dragged item.
+  reorderable(slot, group, id, order, select, move, t) {
+    const d = this.drag;
+    const dragging = d?.group === group && d.moving;
+    const marker = dragging && d.over === id;
+    const destination = (drag, e) => {
+      const from = order.indexOf(drag.id), to = order.indexOf(id);
+      if (from < 0 || from === to || !e.bounds?.width || !e.local_position) return null;
+      const after = e.local_position.x >= e.bounds.width / 2;
+      // Removing the source shifts later insertion points left by one.
+      const index = to + Number(after) - Number(from < to);
+      return index === from ? null : { index, after };
+    };
+    return slot.cursor_grab()
+      .when(dragging, el => el.cursor_grabbing())
+      .when(dragging && d.id === id, el => el.opacity(0.48))
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (group === "tabs" && e.click_count === 2) {
+          this.cancelDrag(cx);
+          run("tab.rename", { id });
+          return;
+        }
+        this.drag = { group, id, x: e.position.x, y: e.position.y, space: this.spaceId };
+      })
+      .on_mouse_move((e, cx) => {
+        const drag = this.drag;
+        if (!drag?.moving || drag.group !== group) return;
+        const target = destination(drag, e);
+        const over = target ? id : null;
+        if (drag.over === over && drag.after === target?.after) return;
+        drag.over = over;
+        drag.after = target?.after;
+        cx.notify();
+      })
+      .on_hover((hovered, cx) => {
+        if (!hovered && this.drag?.group === group && this.drag.over === id) {
+          this.drag.over = null;
+          cx.notify();
+        }
+      })
+      .on_mouse_up("left", (e, cx) => {
+        const drag = this.drag;
+        this.cancelDrag(cx);
+        if (!drag || drag.group !== group) return;
+        if (!drag.moving) {
+          if (drag.id === id) select(cx);
+          return;
+        }
+        const target = destination(drag, e);
+        if (target) move(drag.id, target.index);
+      })
+      .when(marker, el => el.child(div().id("drop-marker").absolute().top(5).bottom(5).w(3).rounded(2).bg(t.accent)
+        .when(d.after, line => line.right(0)).when(!d.after, line => line.left(0))));
   }
 
   // The scroll position only settles after layout: look once things have moved.
@@ -91,6 +182,44 @@ export default class Tabs extends View {
       x += w;
     }
     return { left, right };
+  }
+
+  movePanel(id, index, visible) {
+    const next = visible.slice();
+    next.splice(next.indexOf(id), 1);
+    next.splice(index, 0, id);
+    // Disabled buttons keep their place when the user turns them back on.
+    this.panelOrder = this.panelOrder.map(key => visible.includes(key) ? next.shift() : key);
+    if (!checking()) localStorage.setItem("panel-order", JSON.stringify(this.panelOrder));
+  }
+
+  // Only scan the visible checkout. Schedule the next read after this one
+  // finishes so a slow repository never builds up a queue of Git processes.
+  trackChanges(cwd, on, cx) {
+    if (checking() || (this.changes?.cwd === cwd && this.changes?.on === on)) return;
+    this.changes?.timer.cancel();
+    this.changes = null;
+    if (!cwd) return;
+    const current = this.changes = { cwd, on, dirty: false };
+    const scan = cx => {
+      if (this.changes !== current) return;
+      if (window()?.active === false) {
+        current.timer = cx.timer.after(1000, scan);
+        return;
+      }
+      cx.spawn(async cx => {
+        let dirty = false;
+        try {
+          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false",
+            "status", "--porcelain=v1", "--no-renames", "--untracked-files=normal"], { cwd, on, timeout: 10000 });
+          dirty = status.code === 0 && status.stdout.length > 0;
+        } catch { /* No Git, a missing folder or a disconnected machine: show no badge. */ }
+        if (this.changes !== current) return;
+        current.timer = cx.timer.after(on ? 10000 : 3000, scan);
+        if (current.dirty !== dirty) { current.dirty = dirty; cx.notify(); }
+      });
+    };
+    current.timer = cx.timer.after(0, scan);
   }
 
   savePanel(space, value) {
@@ -234,6 +363,9 @@ export default class Tabs extends View {
     if (this.menu) return this.renderMenu(t);
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
+    this.spaceId = space?.id;
+    if (this.drag && this.drag.space !== this.spaceId) this.drag = null;
+    const tabIds = shown.map(tab => tab.id);
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     const allPanes = panes();
@@ -254,7 +386,8 @@ export default class Tabs extends View {
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
     // Herdr's setting knows only its own two panels; PRs and Branches are this copy's additions and always there.
-    const enabled = [...(shared("workspace.panels") ?? ["files", "changes"]).filter(panel => panel !== "prs" && panel !== "branches"), "prs", "branches"];
+    const configured = shared("workspace.panels") ?? ["files", "changes"];
+    const enabled = this.panelOrder.filter(id => id === "prs" || id === "branches" || configured.includes(id));
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
@@ -265,8 +398,8 @@ export default class Tabs extends View {
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
-    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 62 + 92;
-    const iconWidths = enabled.filter(panel => panel === "files" || panel === "changes" || panel === "prs" || panel === "branches").length * 32;
+    const panelWidths = enabled.reduce((sum, id) => sum + PANELS[id].width + 2 * PANEL_PAD, 0);
+    const iconWidths = enabled.length * 36;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -279,6 +412,16 @@ export default class Tabs extends View {
     // A full-screen program that paints its own background (black, say) fills the sheet under the
     // active tab: the tab takes that color too, so it still reads as part of the sheet.
     const onSheet = allPanes.filter(p => p.tab === selected);
+    // Match the Changes panel: a diff or editor keeps the last terminal's checkout.
+    const focus = focused();
+    const pane = onSheet.find(p => p.pane === focus?.pane);
+    if (pane?.terminal) this.lastTerminal.set(selected, pane.pane);
+    const held = onSheet.find(p => p.pane === this.lastTerminal.get(selected));
+    const cwd = pane?.cwd || focus?.cwd || held?.cwd || onSheet.find(p => p.terminal && p.cwd)?.cwd;
+    const on = focus?.pane === null
+      ? (focus.terminal?.includes("/") ? focus.terminal.split("/")[0] : null)
+      : space?.machine ?? null;
+    this.trackChanges(panelIcons && enabled.includes("changes") ? cwd : null, on, cx);
     const sheetColor = (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
@@ -295,12 +438,6 @@ export default class Tabs extends View {
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
         .text_color(ink)
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = c.id; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-        .on_mouse_up("left", () => {
-          const from = this.pressed; this.pressed = null;
-          if (from && from !== c.id && shown.some(tab => tab.id === from)) run("tab.move", { id: from, index: i + 1 });
-          else run("tab.select", { id: c.id });
-        })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
@@ -311,7 +448,7 @@ export default class Tabs extends View {
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
-      return h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
+      const slot = h_flex().id(`tab-slot-${c.id}`).relative().h(TAB_HEIGHT).items_start().flex_none()
         .when(c.active && !compact, el => el.px(9))
         // A rename or status dot on this or an earlier tab can push the active one out.
         .on_size_change((size, cx) => {
@@ -322,10 +459,14 @@ export default class Tabs extends View {
         .child(tab)
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
+      return this.reorderable(slot, "tabs", c.id, tabIds,
+        () => run("tab.select", { id: c.id }),
+        (id, index) => run("tab.move", { id, index: index + 1 }), t);
     };
     this.shown = shown;
-    const ids = new Set(shown.map(tab => tab.id));
+    const ids = new Set(tabIds);
     for (const id of this.widths.keys()) if (!ids.has(id)) this.widths.delete(id);
+    for (const id of this.lastTerminal.keys()) if (!ids.has(id)) this.lastTerminal.delete(id);
     if (!shown.length) {
       this.measuring?.cancel();
       this.measuring = null;
@@ -347,13 +488,25 @@ export default class Tabs extends View {
       .child(globalThis.window.paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome)).absolute().top(0).left(0).size_full());
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     if (!this.takeAsk(space, cx)) this.syncPanel(space, panel, body, enabled, cx);
-    const panelButton = (id, label, icon) => {
+    const panelButton = id => {
+      const { label, icon } = PANELS[id];
       const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
-        .accessibility_label(label).when(!panelLabels, el => el.tooltip(label))
+      const dirty = id === "changes" && this.changes?.dirty;
+      const hint = dirty ? "Changes: uncommitted changes" : label;
+      const button = h_flex().id(`panel-${id}`).relative().h(28).px(9).gap(6).flex_none().items_center().rounded(7)
+        .accessibility_label(hint).when(!panelLabels || dirty, el => el.tooltip(hint))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+        .hover(s => s.bg(t.hover)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label))
+        // Overlay the outline and dot so a status change never shifts the drag targets.
+        .when(dirty && !on, el => el.bg(t.ansi5 + "17").child(div().id("changes-outline").absolute().inset_0()
+          .rounded(7).border_1().border_color(t.ansi5 + "55")))
+        .when(dirty, el => el.child(div().id("changes-dot").absolute().top(-3).right(panelLabels ? -3 : -2)
+          .size(11).rounded(6).bg(t.ansi5)));
+      const slot = h_flex().id(`panel-slot-${id}`).relative().h(TAB_HEIGHT).px(panelLabels ? PANEL_PAD : 2)
+        .items_center().flex_none().child(button);
+      return this.reorderable(slot, "panels", id, enabled,
+        cx => this.choosePanel(space, on ? null : id, cx),
+        (from, index) => this.movePanel(from, index, enabled), t);
     };
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : windows ? 28 : 22;
@@ -363,8 +516,12 @@ export default class Tabs extends View {
         this.rowWidth = width;
         cx.notify();
       })
-      .on_window_mouse_move(e => { if (e.pressed_button !== "left") this.pressed = null; })
-      .on_mouse_up("left", () => { this.pressed = null; })
+      .on_window_mouse_move((e, cx) => this.follow(e, cx))
+      .on_window_mouse_up("left", (_e, cx) => {
+        // Window observers run before the hovered slot's mouse-up handler.
+        const drag = this.drag;
+        if (drag) cx.timer.after(0, cx => { if (this.drag === drag) this.cancelDrag(cx); });
+      })
       .on_scroll_wheel((e, cx) => { this.wheel(e); this.measure(cx); })
       .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
@@ -383,10 +540,7 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
-        .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
-        .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-        .when(panelIcons, el => el.child(panelButton("prs", "PRs", "mods/pr-panel/icons/pull-request.svg")))
-        .when(panelIcons, el => el.child(panelButton("branches", "Branches", "mods/branches-panel/icons/git-branch.svg")))
+        .when(panelIcons, el => el.children(enabled.map(panelButton)))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))
