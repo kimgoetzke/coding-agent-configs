@@ -1,0 +1,6 @@
+{
+  "layout:custom": {
+    "ctrl-shift-z": "unified-tabs.focus-agent",
+    "ctrl-shift-x": "unified-tabs.close-side-views"
+  }
+}

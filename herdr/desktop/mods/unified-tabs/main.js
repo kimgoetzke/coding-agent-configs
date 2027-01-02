@@ -1,7 +1,7 @@
 // Modified from Herdr's sheet-tabs mod 0.1.21 (see NOTICE).
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, checking, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
+import { spaces, panes, focused, exec, checking, keys, nextCommand, run, openOverlay, closeOverlay, props, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
@@ -9,6 +9,8 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
 const PANEL_PAD = 5;
+const VIEW_TOOL_GAP = 6;
+const VIEW_TOOLS_WIDTH = 2 * 28 + VIEW_TOOL_GAP + 13; // Divider with 6px either side.
 const PANELS = {
   files: { label: "Files", icon: "mods/files/file.svg", width: 64 },
   changes: { label: "Changes", icon: "mods/changes/changes.svg", width: 86 },
@@ -54,6 +56,24 @@ function mix(background, foreground, weight) {
   }).join("");
 }
 
+function agentPane(here, last) {
+  return here.find(p => p.terminal && p.pane === last)
+    ?? here.find(p => p.terminal && p.program?.agent)
+    ?? here.find(p => p.terminal);
+}
+
+// Never send pane.close to a terminal: it would end its process.
+function isSideView(p) {
+  return p.pane && p.terminal === null && (p.mod === "git-diff" || p.mod === "file-editor");
+}
+
+function viewHint(bindings, action, label) {
+  const shortcut = bindings.find(k => k.action === "unified-tabs." + action)?.keys;
+  if (!shortcut) return label;
+  const chord = shortcut.split("-").map(key => key.charAt(0).toUpperCase() + key.slice(1)).join("+");
+  return `${label} (${chord})`;
+}
+
 function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
@@ -67,6 +87,9 @@ function savedPanels() {
 }
 
 export default class Tabs extends View {
+  // Herdr zooms split panes, but the right panel belongs to the layout.
+  hiddenPanels = new Map();
+
   init(_props, cx) {
     // Opened as the popup listing tabs scrolled out of view.
     if (props()?.hidden) {
@@ -82,6 +105,52 @@ export default class Tabs extends View {
     this.widths = new Map();
     this.lastTerminal = new Map();
     this.edges = { left: [], right: [] };
+    if (!checking()) cx.spawn(async cx => {
+      for (;;) {
+        const command = await nextCommand();
+        this.viewCommand(command, cx);
+      }
+    });
+  }
+
+  viewCommand(command, cx, tab = this.selected) {
+    const close = command === "close-side-views";
+    if (!close && command !== "focus-agent") return;
+    const focus = focused();
+    if (!tab || focus?.tab !== tab) return;
+    const space = spaces().find(s => s.active);
+    if (!space?.tabs.some(t => t.active && t.id === tab)) return;
+    const here = panes().filter(p => p.tab === tab);
+    const target = here.find(p => p.terminal && p.pane === focus.pane) ?? agentPane(here, this.lastTerminal.get(tab));
+    if (!target) return;
+    const root = layout();
+    const panel = shownPanel(findNode(root, "panel"), findNode(root, "panel-body"));
+    const hidden = this.hiddenPanels.get(tab);
+    const pane = target.pane;
+
+    if (close) {
+      const sideViews = here.filter(isSideView);
+      if (!panel && !hidden && !sideViews.length) return;
+      if (target.zoomed) run("pane.zoom", { pane });
+      if (panel || hidden) this.choosePanel(space, null, cx);
+      for (const view of sideViews) run("pane.close", { pane: view.pane });
+      run("pane.focus", { pane });
+      cx.notify();
+      return;
+    }
+
+    if (target.zoomed || hidden) {
+      if (target.zoomed) run("pane.zoom", { pane });
+      if (hidden) this.choosePanel(space, hidden, cx);
+    } else {
+      if (panel) {
+        this.hiddenPanels.set(tab, panel);
+        this.showPanel(null, cx);
+      }
+      // Zoom already focuses the pane. A single terminal cannot zoom.
+      run(here.length > 1 ? "pane.zoom" : "pane.focus", { pane });
+    }
+    cx.notify();
   }
 
   cancelDrag(cx) {
@@ -246,6 +315,7 @@ export default class Tabs extends View {
   }
 
   choosePanel(space, value, cx) {
+    this.hiddenPanels.delete(this.selected);
     if (space) this.savePanel(space.id, value);
     this.showPanel(value, cx);
   }
@@ -303,17 +373,19 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // The first space follows the saved layout clicks. Only a space switch
-  // restores a panel from the tab row's own store.
+  // The right panel is shared by a space, except while a tab hides it temporarily.
   syncPanel(space, panel, body, enabled, cx) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
     const stored = savedPanels()[space.id];
-    if (space.id !== this.space) {
+    const hidden = this.hiddenPanels.has(this.selected);
+    const changedFocus = this.panelTab !== this.selected && (hidden || this.hiddenPanels.has(this.panelTab));
+    this.panelTab = this.selected;
+    if (space.id !== this.space || changedFocus) {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      const want = enabled.includes(stored) ? stored : null;
+      const want = !hidden && enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
         return;
@@ -321,6 +393,10 @@ export default class Tabs extends View {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
+    if (hidden) {
+      if (!now) return;
+      this.hiddenPanels.delete(this.selected);
+    }
     // Keep choices for panels available in a different composition.
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
       this.savePanel(space.id, now);
@@ -361,7 +437,8 @@ export default class Tabs extends View {
   render(cx) {
     const t = theme();
     if (this.menu) return this.renderMenu(t);
-    const space = spaces().find(p => p.active);
+    const allSpaces = spaces();
+    const space = allSpaces.find(p => p.active);
     const shown = space?.tabs ?? [];
     this.spaceId = space?.id;
     if (this.drag && this.drag.space !== this.spaceId) this.drag = null;
@@ -396,7 +473,9 @@ export default class Tabs extends View {
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
-    const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
+    const available = rowWidth - left - right - restore - captionWidth - 28;
+    const viewTools = available >= 90 + VIEW_TOOLS_WIDTH;
+    const tabRoom = available - (viewTools ? VIEW_TOOLS_WIDTH : 0);
     // Keep room for the active tab before giving any of it to the panels.
     const panelWidths = enabled.reduce((sum, id) => sum + PANELS[id].width + 2 * PANEL_PAD, 0);
     const iconWidths = enabled.length * 36;
@@ -442,7 +521,7 @@ export default class Tabs extends View {
         .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(c.active ? 1 : 0.6)
           .child(program.tint ? svg(program.icon).size(14).text_color(ink) : image(program.icon).size(14))))
         .child(div().min_w(0).max_w(170).truncate().child(name))
-        .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
+        .when(c.zoomed || this.hiddenPanels.has(c.id), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(!squeeze && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
@@ -488,6 +567,13 @@ export default class Tabs extends View {
       .child(globalThis.window.paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome)).absolute().top(0).left(0).size_full());
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
     if (!this.takeAsk(space, cx)) this.syncPanel(space, panel, body, enabled, cx);
+    for (const id of this.hiddenPanels.keys()) {
+      if (!allSpaces.some(s => s.tabs.some(tab => tab.id === id))) this.hiddenPanels.delete(id);
+    }
+    const terminal = agentPane(onSheet, this.lastTerminal.get(selected));
+    const restoring = terminal?.zoomed || this.hiddenPanels.has(selected);
+    const canClose = terminal && (this.hiddenPanels.has(selected) || (panel && !panel.hidden) || onSheet.some(isSideView));
+    const bindings = viewTools ? keys() : [];
     const panelButton = id => {
       const { label, icon } = PANELS[id];
       const on = panel && !panel.hidden && body?.active === id;
@@ -540,6 +626,16 @@ export default class Tabs extends View {
         .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
       .child(div().flex_1())
       .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+        .when(viewTools, el => el
+          .child(button("focus-agent", svg(restoring ? "mods/pane/unzoom.svg" : "mods/pane/zoom.svg").size(16),
+            viewHint(bindings, "focus-agent", restoring ? "Restore panes" : "Maximise agent"),
+            (_e, cx) => this.viewCommand("focus-agent", cx, selected))
+            .mr(VIEW_TOOL_GAP).when(!terminal, b => b.opacity(0.45)))
+          .child(button("close-side-views", svg("mods/unified-tabs/close-side-views.svg").size(16),
+            viewHint(bindings, "close-side-views", "Close side views"),
+            (_e, cx) => this.viewCommand("close-side-views", cx, selected))
+            .when(!canClose, b => b.opacity(0.45)))
+          .child(div().w(1).h(16).mx(6).bg(t.border)))
         .when(panelIcons, el => el.children(enabled.map(panelButton)))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))

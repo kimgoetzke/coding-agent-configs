@@ -12,13 +12,14 @@ const source = fs.readFileSync(path.join(__dirname, "../main.js"), "utf8")
 // before the release reaches its target, even over another mod.
 function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
   const nodes = new Map(), ran = [], timers = [];
-  function element() {
-    const node = { events: {}, styles: {} };
+  function element(icon) {
+    const node = { events: {}, styles: {}, icon, childNodes: [] };
     const proxy = new Proxy(node, {
       get(obj, key) {
         if (key in obj) return obj[key];
         return (...args) => {
           if (key === "id") nodes.set(args[0], node);
+          if (key === "child") node.childNodes.push(args[0]);
           if (key === "when" && args[0]) args[1](proxy);
           if (key.startsWith("on_")) node.events[key + (args.length === 2 ? ":" + args[0] : "")] = args.at(-1);
           node.styles[key] = args[0];
@@ -29,7 +30,10 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     return proxy;
   }
   const space = { id: "s", active: true, tabs: ["a", "b", "c"].map(id => ({ id, name: id, active: id === "a" })) };
+  let deliver;
   const env = vm.createContext({
+    keys: () => git.bindings ?? [],
+    nextCommand: () => new Promise(resolve => { deliver = resolve; }),
     View: class {}, props: () => ({}), spaces: () => [space], panes: () => git.panes ?? [],
     focused: () => git.focus, exec: git.exec,
     theme: () => ({ accent: "blue", ansi3: "#e0bb65", ansi5: "#c77dbb", chrome: "#111213", selected: "selected" }), settings: () => ({ zoom: 1 }), window: () => ({ active: git.active }),
@@ -51,7 +55,13 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     } },
   };
   const view = new env.Tabs();
-  view.init({}, cx);
+  // The command listener runs for the lifetime of the bar, unlike Git jobs.
+  view.init({}, { ...cx, spawn(fn) { void fn(cx); } });
+  async function command(name) {
+    deliver(name);
+    await new Promise(setImmediate);
+    draw();
+  }
   function draw() { nodes.clear(); view.render(cx); }
   draw();
   function pointer(key, x, down, clicks = 1) {
@@ -77,8 +87,193 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     await Promise.all(jobs.splice(0));
     draw();
   }
-  return { nodes, ran, pointer, panels, space, draw, tick };
+  const click = id => nodes.get(id).events.on_click?.({}, cx);
+  return { nodes, ran, pointer, panels, space, draw, tick, click, command };
 }
+
+function maximised(nodes, id) {
+  return nodes.get(`tab-${id}`).childNodes.some(child => child.icon === "mods/pane/unzoom.svg");
+}
+
+function sideViews() {
+  return {
+    focus: { tab: "a", pane: "second" },
+    panes: [
+      { tab: "a", pane: "first", terminal: "t1" },
+      { tab: "a", pane: "second", terminal: "t2", program: { agent: true } },
+      { tab: "a", pane: "diff", terminal: null, mod: "git-diff" },
+      { tab: "a", pane: "editor", terminal: null, mod: "file-editor" },
+      { tab: "a", pane: "board", terminal: null, mod: "board" },
+      { tab: "b", pane: "other", terminal: null, mod: "file-editor" },
+    ],
+    layout: { panel: { hidden: false }, "panel-body": { active: "changes" } },
+  };
+}
+
+test("focus hides the panel and zooms the last terminal; restore never closes a pane", () => {
+  const state = sideViews(), storage = new Map();
+  const { nodes, ran, click, draw } = bar(storage, undefined, state);
+  state.focus.pane = "editor";
+  draw();
+  assert.equal(nodes.get("focus-agent").styles.mr, 6);
+  click("focus-agent");
+  assert.deepEqual(ran, [
+    ["layout.hide", { id: "panel" }],
+    ["pane.zoom", { pane: "second" }],
+  ]);
+  assert.equal(JSON.parse(storage.get("panels")).s, "changes");
+  state.layout.panel.hidden = true;
+  state.panes[1].zoomed = true;
+  state.focus.pane = "second";
+  draw();
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Restore panes");
+  click("focus-agent");
+  assert.deepEqual(ran.slice(2), [
+    ["pane.zoom", { pane: "second" }],
+    ["layout.select", { stack: "panel-body", child: "changes" }],
+    ["layout.show", { id: "panel" }],
+  ]);
+});
+
+test("close side views hides the panel, closes only this tab's diffs and editors and focuses its agent", () => {
+  const state = sideViews();
+  state.focus.pane = "diff";
+  const { ran, click } = bar(undefined, undefined, state);
+  click("close-side-views");
+  assert.deepEqual(ran, [
+    ["layout.hide", { id: "panel" }],
+    ["pane.close", { pane: "diff" }],
+    ["pane.close", { pane: "editor" }],
+    ["pane.focus", { pane: "second" }],
+  ]);
+});
+
+test("clearing from focus mode restores other terminal splits and rechecks pane types before closing", () => {
+  const state = sideViews();
+  state.layout.panel.hidden = true;
+  state.panes[1].zoomed = true;
+  const { ran, click } = bar(undefined, undefined, state);
+  state.panes[2] = { tab: "a", pane: "diff", terminal: "t3" };
+  click("close-side-views");
+  assert.deepEqual(ran, [
+    ["pane.zoom", { pane: "second" }],
+    ["pane.close", { pane: "editor" }],
+    ["pane.focus", { pane: "second" }],
+  ]);
+});
+
+test("neither tool closes a mod-only tab or acts on a stale tab", () => {
+  const state = sideViews();
+  const { click, ran, draw } = bar(undefined, undefined, state);
+  state.focus.tab = "b";
+  click("close-side-views");
+  click("focus-agent");
+  state.focus = { tab: "a", pane: "editor" };
+  state.panes = state.panes.filter(p => !p.terminal);
+  draw();
+  click("close-side-views");
+  click("focus-agent");
+  assert.deepEqual(ran, []);
+});
+
+test("a single terminal restores the exact panel, even though Herdr never zooms it", async () => {
+  for (const id of ["files", "changes", "prs", "branches"]) {
+    const state = sideViews(), storage = new Map();
+    state.layout["panel-body"].active = id;
+    state.panes = [state.panes[1]];
+    const { nodes, ran, click, draw, command } = bar(storage, undefined, state);
+    click("focus-agent");
+    assert.deepEqual(ran.splice(0), [["layout.hide", { id: "panel" }], ["pane.focus", { pane: "second" }]]);
+    state.layout.panel.hidden = true;
+    draw();
+    draw();
+    assert.equal(nodes.get("focus-agent").styles.tooltip, "Restore panes");
+    assert.ok(maximised(nodes, "a"));
+    assert.equal(JSON.parse(storage.get("panels")).s, id);
+    await command("focus-agent");
+    assert.deepEqual(ran, [["layout.select", { stack: "panel-body", child: id }], ["layout.show", { id: "panel" }]]);
+    state.layout.panel.hidden = false;
+    draw();
+    assert.equal(nodes.get("focus-agent").styles.tooltip, "Maximise agent");
+    assert.ok(!maximised(nodes, "a"));
+  }
+});
+
+test("focus is local to its tab and closing while maximised forgets the hidden panel", async () => {
+  const state = sideViews(), storage = new Map();
+  state.panes = [state.panes[1], { tab: "b", pane: "other", terminal: "t3" }];
+  const { ran, draw, click, command, space, nodes } = bar(storage, undefined, state);
+  function select(id, pane) {
+    state.focus = { tab: id, pane };
+    for (const tab of space.tabs) tab.active = tab.id === id;
+    draw();
+  }
+  await command("focus-agent");
+  state.layout.panel.hidden = true;
+  draw();
+  ran.length = 0;
+  select("b", "other");
+  assert.ok(maximised(nodes, "a"));
+  assert.ok(!maximised(nodes, "b"));
+  assert.deepEqual(ran.splice(0), [["layout.select", { stack: "panel-body", child: "changes" }], ["layout.show", { id: "panel" }]]);
+  state.layout.panel.hidden = false;
+  draw();
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Maximise agent");
+  select("a", "second");
+  assert.deepEqual(ran.splice(0), [["layout.hide", { id: "panel" }]]);
+  state.layout.panel.hidden = true;
+  draw();
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Restore panes");
+  click("close-side-views");
+  draw();
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Maximise agent");
+  assert.ok(!maximised(nodes, "a"));
+  assert.equal(JSON.parse(storage.get("panels")).s, null);
+});
+
+test("zoom and restore without a panel never opens a sidebar", async () => {
+  const state = sideViews();
+  state.layout.panel.hidden = true;
+  const { ran, command, click, draw, nodes, space } = bar(undefined, undefined, state);
+  await command("focus-agent");
+  state.panes[1].zoomed = space.tabs[0].zoomed = true;
+  draw();
+  assert.ok(maximised(nodes, "a"));
+  click("focus-agent");
+  assert.deepEqual(ran, [["pane.zoom", { pane: "second" }], ["pane.zoom", { pane: "second" }]]);
+});
+
+test("custom shortcuts match the buttons, and closing side views never falls back to closing a terminal", async () => {
+  const config = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../keys.json"), "utf8"));
+  const section = "layout:custom";
+  const state = sideViews();
+  state.bindings = Object.entries(config[section]).map(([keys, action]) => ({ section, keys, action }));
+  const { nodes, command, ran } = bar(undefined, undefined, state);
+  const press = shortcut => {
+    const action = config[section][shortcut];
+    assert.ok(action.startsWith("unified-tabs."));
+    return command(action.slice("unified-tabs.".length));
+  };
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Maximise agent (Ctrl+Shift+Z)");
+  assert.equal(nodes.get("close-side-views").styles.tooltip, "Close side views (Ctrl+Shift+X)");
+  await press("ctrl-shift-z");
+  assert.deepEqual(ran.splice(0), [["layout.hide", { id: "panel" }], ["pane.zoom", { pane: "second" }]]);
+  state.layout.panel.hidden = true;
+  state.panes[1].zoomed = true;
+  await command("unknown");
+  assert.equal(nodes.get("focus-agent").styles.tooltip, "Restore panes (Ctrl+Shift+Z)");
+  await press("ctrl-shift-z");
+  assert.deepEqual(ran.splice(0), [["pane.zoom", { pane: "second" }],
+    ["layout.select", { stack: "panel-body", child: "changes" }], ["layout.show", { id: "panel" }]]);
+  state.layout.panel.hidden = false;
+  state.panes[1].zoomed = false;
+  await press("ctrl-shift-x");
+  assert.deepEqual(ran.splice(0), [["layout.hide", { id: "panel" }], ["pane.close", { pane: "diff" }], ["pane.close", { pane: "editor" }], ["pane.focus", { pane: "second" }]]);
+  state.layout.panel.hidden = true;
+  state.panes = state.panes.filter(p => p.terminal);
+  await press("ctrl-shift-x");
+  assert.deepEqual(ran, []);
+});
 
 test("dragging across tabs previews the insertion edge and moves only on release", () => {
   const { nodes, ran, pointer } = bar();
