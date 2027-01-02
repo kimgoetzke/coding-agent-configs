@@ -1,0 +1,7 @@
+Unified Pane
+
+A modified copy of sheet-pane from Herdr Desktop 0.1.21
+(https://github.com/herdrdev/herdr-app), Apache License 2.0.
+
+Changed main.js to support two-click dismissal on Git Diff headers.
+Renamed the mod in mod.json and added tests.
