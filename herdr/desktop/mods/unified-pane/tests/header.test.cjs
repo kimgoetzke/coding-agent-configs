@@ -93,8 +93,32 @@ test("zoom badge, split, zoom and close buttons handle their own clicks and canc
   }
 });
 
-test("terminal, editor and other pane headers still only focus", () => {
-  for (const patch of [{ terminal: "t2" }, { mod: "file-editor" }, { mod: null, terminal: "t3" }]) {
+test("editor and preview headers close the pane, not individual files", () => {
+  for (const name of ["main.js", "Preview.png"]) {
+    const { pane, draw, ran, timers } = header();
+    Object.assign(pane, { mod: "file-editor", name, zoomed: false });
+    draw().click();
+    assert.equal(timers[0].ms, 3000);
+    const area = draw();
+    assert.equal(area.bg, "#ff000017");
+    assert.match(JSON.stringify(area), /Click again to close File Editor/);
+    area.click();
+    assert.deepEqual(ran, [["pane.focus", "diff"], ["pane.close", "diff"]]);
+  }
+});
+
+test("the only pane in a tab is never dismissed by repeated clicks", () => {
+  const { all, draw, ran, pane } = header();
+  pane.mod = "file-editor";
+  all.splice(0, 1);
+  draw().click();
+  assert.doesNotMatch(JSON.stringify(draw()), /Click again/);
+  draw().click();
+  assert.equal(ran.some(([op]) => op === "pane.close"), false);
+});
+
+test("terminal and unrelated pane headers still only focus", () => {
+  for (const patch of [{ terminal: "t2" }, { mod: "file-editor", terminal: "t2" }, { mod: "other" }, { mod: null, terminal: "t3" }]) {
     const { pane, draw, ran } = header();
     Object.assign(pane, patch);
     draw().click(); draw().click();
@@ -107,6 +131,8 @@ test("a stale click cannot close a replaced or unfocused pane", () => {
     h => { h.active.tab = "b"; },
     h => { h.active.pane = "shell"; },
     h => { h.pane.terminal = "t2"; },
+    h => { h.pane.mod = "file-editor"; },
+    h => { h.all.splice(0, 1); },
     h => { h.all.splice(1, 1); },
     h => { h.props.pane = "other"; },
   ]) {

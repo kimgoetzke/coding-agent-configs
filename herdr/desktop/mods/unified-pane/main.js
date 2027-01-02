@@ -1,10 +1,18 @@
-// Modified from Herdr sheet-pane: two-click dismissal for Git Diff headers only.
+// Modified from Herdr sheet-pane: two-click dismissal for diff and editor panes.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, panes, props, run, theme, home } from "herdr";
 
 const DISMISS_WINDOW_MS = 3000;
-const isDiff = p => p?.mod === "git-diff" && p.terminal === null;
+
+function dismissLabel(p, all) {
+  if (!p?.pane || !p.tab || p.terminal !== null) return null;
+  // Closing the sole pane would also close its tab.
+  if (!all.some(other => other.tab === p.tab && other.pane && other.pane !== p.pane)) return null;
+  if (p.mod === "git-diff") return "Git Diff";
+  if (p.mod === "file-editor") return "File Editor";
+  return null;
+}
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -47,21 +55,23 @@ export default class Pane extends View {
 
   close() { this.cancelDismiss(); }
 
-  clickDiff(pane, tab, cx) {
+  clickHeader(pane, tab, label, cx) {
     const pending = this.dismiss;
     this.cancelDismiss();
     const active = focused();
     // Recheck the live pane, not just the header from the last draw.
     if (!pane || !tab || props()?.pane !== pane || active?.tab !== tab) return;
-    if (!panes().some(p => p.pane === pane && p.tab === tab && isDiff(p))) return;
+    const all = panes();
+    const current = all.find(p => p.pane === pane && p.tab === tab);
+    if (dismissLabel(current, all) !== label) return;
     const now = Date.now();
-    if (pending?.pane === pane && pending.tab === tab && active.pane === pane && now < pending.until) {
+    if (pending?.pane === pane && pending.tab === tab && pending.label === label && active.pane === pane && now < pending.until) {
       run("pane.close", { pane });
       return;
     }
     run("pane.focus", { pane });
     this.dismiss = {
-      pane, tab, until: now + DISMISS_WINDOW_MS,
+      pane, tab, label, until: now + DISMISS_WINDOW_MS,
       timer: cx.timer.after(DISMISS_WINDOW_MS, cx => { this.dismiss = null; cx.notify(); }),
     };
     cx.notify();
@@ -95,8 +105,9 @@ export default class Pane extends View {
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
     const st = p.status;
-    const diff = isDiff(p);
-    const confirming = diff && this.dismiss?.pane === pane && this.dismiss.tab === p.tab && this.dismiss.until > Date.now();
+    const label = dismissLabel(p, all);
+    const confirming = Boolean(label) && this.dismiss?.pane === pane && this.dismiss.tab === p.tab
+      && this.dismiss.label === label && this.dismiss.until > Date.now();
     return h_flex()
       .id(`pane-head-${pane}`)
       .size_full()
@@ -106,9 +117,9 @@ export default class Pane extends View {
       .when(!background || confirming, el => el.bg(confirming ? base.ansi1 + "17" : t.background))
       .text_size(12.5)
       .on_hover((hovered, cx) => { this.hovered = hovered; cx.notify(); })
-      .when(diff, el => el.cursor_pointer().tooltip("Click twice to close Git Diff")
+      .when(Boolean(label), el => el.cursor_pointer().tooltip(`Click twice to close ${label}`)
         .on_mouse_down_out((_e, cx) => { if (this.dismiss) { this.cancelDismiss(); cx.notify(); } }))
-      .on_click((_e, cx) => diff ? this.clickDiff(pane, p.tab, cx) : run("pane.focus", { pane }))
+      .on_click((_e, cx) => label ? this.clickHeader(pane, p.tab, label, cx) : run("pane.focus", { pane }))
       .when(Boolean(pic), (el) => el.child(div().flex_none().opacity(p.focused || background ? 1 : 0.6).child(pic)))
       .child(div().flex_none().truncate().max_w(260).font_medium().text_color(p.focused ? t.foreground : t.muted).child(name))
       .when(p.zoomed, el => el.child(h_flex().id(`ph-zoomed-${pane}`).flex_none().h(20).px(7).gap(5).items_center().rounded(6)
@@ -118,7 +129,7 @@ export default class Pane extends View {
         .child(svg("mods/pane/unzoom.svg").size(12))
         .child(`Zoomed · ${all.filter(o => o.tab === p.tab).length} panes`)))
       .child(div().flex_1().min_w(0).truncate().text_color(confirming ? base.ansi1 : t.dim)
-        .child(confirming ? "Click again to close Git Diff" : p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
+        .child(confirming ? `Click again to close ${label}` : p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).child("Needs you")))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
