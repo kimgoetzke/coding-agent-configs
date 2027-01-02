@@ -42,7 +42,7 @@ function bar(storage = new Map(), enabled = ["files", "changes"], git = {}) {
     layout: () => ({}), findNode: (_, id) => git.layout?.[id], SIDEBAR: {}, rememberWidth() {}, sidebarMode() {},
     div: element, h_flex: element, svg: element, PathBuilder: { fill: element },
     ScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({ x: 0 }), viewport_size: () => ({ width: 0 }) }) },
-    shared: key => key === "workspace.panels" ? enabled : null, checking: () => false,
+    shared: key => key === "workspace.panels" ? enabled : git.shared?.[key] ?? null, checking: () => false,
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
     run: (command, args) => ran.push([command, { ...args }]),
   });
@@ -522,6 +522,75 @@ test("reordering a subset preserves hidden panels and normalises stale stored ID
   pointer("panel-slot-prs", 10, "move");
   pointer("panel-slot-prs", 10, "release");
   assert.deepEqual(bar(storage).panels(), ["panel-slot-files", "panel-slot-changes", "panel-slot-branches", "panel-slot-prs"]);
+});
+
+test("Changes maximises a new diff in split mode and a repeat click closes only the diff", () => {
+  const state = sideViews(), shared = state.shared = {};
+  const diff = state.panes.splice(2, 1)[0];
+  const { ran, draw } = bar(undefined, undefined, state);
+  const open = { tab: "a", root: "/repo", path: "src/a", group: "unstaged", source: { kind: "work" }, at: Date.now() };
+  shared["git-diff.open"] = open;
+  draw();
+  assert.deepEqual(ran, [], "wait for the pane");
+  state.panes.push(diff);
+  state.focus.pane = "diff";
+  draw();
+  shared["git-diff.open"] = null;
+  shared["git-diff.shown"] = { a: { root: "/repo", path: "src/a", group: "unstaged", source: "work" } };
+  draw();
+  draw();
+  assert.deepEqual(ran.splice(0), [["pane.zoom", { pane: "diff" }], ["git-diff.split", {}]]);
+  diff.zoomed = true;
+  shared["git-diff.open"] = { ...open, at: open.at + 1 };
+  draw();
+  draw();
+  assert.deepEqual(ran, [["pane.close", { pane: "diff" }], ["pane.focus", { pane: "second" }]]);
+});
+
+test("changing file, staging group, revision or checkout keeps the maximised diff open", () => {
+  const state = sideViews(), shared = state.shared = {};
+  state.panes[2].zoomed = true;
+  state.focus.pane = "diff";
+  const shown = { root: "/repo", on: null, source: "work", group: "unstaged", path: "a" };
+  shared["git-diff.shown"] = { a: shown };
+  const { ran, draw } = bar(undefined, undefined, state);
+  let at = Date.now();
+  for (const [source, group, path, root, on] of [
+    [{ kind: "work" }, "staged", "a"], [{ kind: "work" }, "staged", "b"],
+    [{ kind: "work" }, "staged", "b", "/other"], [{ kind: "work" }, "staged", "b", "/other", "remote"],
+    [{ kind: "commit", sha: "abc" }, null, "b"], [{ kind: "commit", sha: "def" }, null, "b"],
+    [{ kind: "compare", from: "abc", to: "def" }, null, "b"], [{ kind: "stash", sha: "fed" }, "untracked", "b"],
+  ]) {
+    const ask = { at: ++at, tab: "a", root: root ?? "/repo", on: on ?? null, path, group, source };
+    shared["git-diff.open"] = ask;
+    draw();
+    shared["git-diff.open"] = null;
+    shared["git-diff.shown"].a = { ...ask, group: group ?? "files",
+      source: source.kind === "compare" ? "abc..def" : source.sha ?? "work" };
+    draw();
+    assert.deepEqual(ran.splice(0), [["git-diff.split", {}]]);
+  }
+  shared["git-diff.shown"].a.path = "internal";
+  draw();
+  assert.deepEqual(ran, [], "navigation inside the diff viewer is unchanged");
+});
+
+test("ignore requests from other panels or tabs, history and stale requests", () => {
+  const state = sideViews(), shared = state.shared = {};
+  const file = { root: "/repo", group: "unstaged", path: "a", source: "work" };
+  shared["git-diff.shown"] = { a: file };
+  const { ran, draw } = bar(undefined, undefined, state);
+  const ask = { ...file, tab: "a", source: { kind: "work" }, at: Date.now() };
+  state.layout["panel-body"].active = "files";
+  shared["git-diff.open"] = ask;
+  draw();
+  state.layout["panel-body"].active = "changes";
+  draw();
+  for (const change of [{ tab: "b" }, { source: { kind: "history" } }, { at: 1 }]) {
+    shared["git-diff.open"] = { ...ask, at: ++ask.at, ...change };
+    draw();
+  }
+  assert.deepEqual(ran, []);
 });
 
 test("Changes shows a mauve corner badge for staged, unstaged or untracked files, even when open", async () => {

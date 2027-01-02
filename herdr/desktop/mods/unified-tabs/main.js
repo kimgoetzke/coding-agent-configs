@@ -69,6 +69,14 @@ function isSideView(p) {
   return p.pane && p.terminal === null && (p.mod === "git-diff" || p.mod === "file-editor");
 }
 
+// git-diff.shown identifies revisions by a single SHA or a comparison range.
+function sameDiff(ask, shown) {
+  const s = ask.source;
+  const source = s.kind === "work" ? "work" : s.kind === "compare" ? `${s.from}..${s.to}` : s.sha;
+  return shown?.root === ask.root && (shown.on ?? null) === (ask.on ?? null)
+    && shown.source === source && shown.path === ask.path && shown.group === (ask.group ?? "files");
+}
+
 function viewHint(bindings, action, label) {
   const shortcut = bindings.find(k => k.action === "unified-tabs." + action)?.keys;
   if (!shortcut) return label;
@@ -118,6 +126,7 @@ export default class Tabs extends View {
     this.shown = [];
     this.widths = new Map();
     this.lastTerminal = new Map();
+    this.diffAt = shared("git-diff.open")?.at;
     this.edges = { left: [], right: [] };
     if (!checking()) cx.spawn(async cx => {
       for (;;) {
@@ -425,6 +434,37 @@ export default class Tabs extends View {
     this.showPanel(value, cx);
   }
 
+  // Changes publishes a request before its diff pane exists. Wait for the
+  // viewer to display that file before sending its split-layout command.
+  syncDiff(panel, tab, here, terminal) {
+    if (checking()) return;
+    const ask = shared("git-diff.open");
+    const diff = here.find(p => p.mod === "git-diff" && p.terminal === null && p.pane);
+    const existing = diff && diff.pane === this.diffPane;
+    this.diffPane = diff?.pane;
+    const fresh = ask && ask.at !== this.diffAt;
+    if (fresh) {
+      this.diffAt = ask.at;
+      this.pendingDiff = ask.path && ask.root && ["work", "commit", "stash", "compare"].includes(ask.source?.kind)
+        ? ask : null;
+    }
+    const request = this.pendingDiff;
+    if (!request) return;
+    if (panel !== "changes" || !terminal || tab !== request.tab || Date.now() - request.at > 10000) {
+      this.pendingDiff = null;
+      return;
+    }
+    if (!diff || !sameDiff(request, shared("git-diff.shown")?.[tab])) return;
+    this.pendingDiff = null;
+    if (fresh && existing) {
+      run("pane.close", { pane: diff.pane });
+      run("pane.focus", { pane: terminal.pane });
+      return;
+    }
+    if (!diff.zoomed) run("pane.zoom", { pane: diff.pane });
+    run("git-diff.split");
+  }
+
   // Unified Sidebar asked for a PR (shared "pr-panel.open"): once its space shows, the PRs panel
   // opens there in place of the one that space had last.
   takeAsk(space, cx) {
@@ -560,7 +600,8 @@ export default class Tabs extends View {
     if (pair && !checking()) {
       // Never show the same terminal twice, or leak it into another space.
       const side = findNode(root, "ut-side");
-      const visible = dockSource(pair.space, pair.owner, pair.tab)?.terminal === pair.terminal;
+      const diffZoomed = allPanes.some(p => p.tab === selected && p.mod === "git-diff" && p.zoomed);
+      const visible = !diffZoomed && dockSource(pair.space, pair.owner, pair.tab)?.terminal === pair.terminal;
       if (visible && side && !side.hidden) {
         split = { tab: pair.tab, edge: findNode(root, "ut-pair")?.type === "column" ? "down" : "right" };
       }
@@ -692,6 +733,7 @@ export default class Tabs extends View {
       if (!allSpaces.some(s => s.tabs.some(tab => tab.id === id))) this.hiddenPanels.delete(id);
     }
     const terminal = agentPane(onSheet, this.lastTerminal.get(selected));
+    this.syncDiff(shownPanel(panel, body), selected, onSheet, terminal);
     const restoring = terminal?.zoomed || this.hiddenPanels.has(selected);
     const canClose = terminal && (this.hiddenPanels.has(selected) || (panel && !panel.hidden) || onSheet.some(isSideView));
     const bindings = viewTools ? keys() : [];
