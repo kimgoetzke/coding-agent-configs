@@ -37,6 +37,10 @@ for (const id of ["typescript", "tsx"]) {
     "named-type": { pattern: /(:\s*)[A-Z][\w$]*(?:\.[A-Z][\w$]*)*/, lookbehind: true },
   });
 }
+// Keep CSS-wide values highlighted without matching parts of custom properties.
+langs.insertBefore("css", "function", {
+  keyword: { pattern: /(^|[^\w-])(?:inherit|initial|revert(?:-layer)?|unset)(?![\w-])/i, lookbehind: true },
+});
 // Prism knows Nix builtins but not attribute assignments or lib calls.
 langs.insertBefore("nix", "function", {
   property: /\b[a-zA-Z_][\w'-]*(?=\s*=(?!=))/,
@@ -49,10 +53,11 @@ for (const [kind, endings] of [
   [langs.javascript, "js mjs cjs"], [langs.typescript, "ts mts cts"],
   [langs.jsx, "jsx"], [langs.tsx, "tsx"], [langs.python, "py pyi"],
   [langs.bash, "sh bash bashrc bash_profile"], [langs.yaml, "yaml yml"],
-  [langs.json, "json jsonc"], [langs.markup, "html htm xml svg"],
+  [langs.json, "json jsonc"], [langs.toml, "toml"],
+  [langs.markup, "html htm xml svg"], [langs.css, "css"],
   [slash, "kt cs c cc cpp h hpp swift dart vue svelte"],
-  [php, "php phtml"], [hash, "rb zsh fish pl"], [css, "css scss less"],
-  [data, "toml ini"], [sql, "sql"],
+  [php, "php phtml"], [hash, "rb zsh fish pl"], [css, "scss less"],
+  [data, "ini"], [sql, "sql"],
 ]) {
   for (const ending of endings.split(" ")) suffixes.set(ending, kind);
 }
@@ -72,15 +77,21 @@ const tones = {
   comment: "comment", number: "number", boolean: "constant", constant: "constant", null: "constant",
   key: "property", property: "property", "literal-property": "property", "attr-name": "property",
   variable: "variable", "template-punctuation": "string",
+  table: "type", date: "number", entity: "constant", doctype: "keyword",
+  class: "type", id: "type", "pseudo-class": "keyword", "pseudo-element": "keyword",
+  rule: "keyword", important: "keyword", hexcode: "constant", color: "constant", unit: "constant",
 };
 
 function tokenTone(token, parent, grammar) {
   if (typeof token === "string") {
     if (parent === "string") return "string";
-    if ((parent === "generic" || parent === "tag") && token.trim()) return "type";
+    if ((parent === "generic" || parent === "tag" || parent === "selector") && token.trim()) return "type";
     return null;
   }
   if (token.type === "builtin" && grammar === langs.bash) return "function";
+  // Prism nests CSS and event handlers inside special HTML attributes.
+  if (token.type === "attr-value" && parent === "special-attr") return null;
+  if (token.type === "color" && Array.isArray(token.content)) return null;
   // Descend into shell and Nix strings to colour interpolated code.
   if (token.type === "string" && Array.isArray(token.content)) return null;
   return tones[token.type];
@@ -93,7 +104,7 @@ function prismSpans(text, grammar) {
       const end = start + token.length;
       const tone = tokenTone(token, parent, grammar);
       // JSX and HTML include the equals sign in the attribute value.
-      if (token.type === "attr-value" && text[start] === "=") start++;
+      if (tone && token.type === "attr-value" && text[start] === "=") start++;
       if (tone && end > start) result.push({ start, end, tone });
       else if (Array.isArray(token.content)) visit(token.content, start, token.type);
       start = end;

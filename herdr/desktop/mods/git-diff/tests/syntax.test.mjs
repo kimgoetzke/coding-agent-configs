@@ -59,3 +59,24 @@ test("other languages retain their existing colours or plain text", () => {
   assert.equal(language("notes.txt"), null);
   assert.deepEqual(spans("plain", null), []);
 });
+
+for (const [file, line, expected] of [
+  ["Cargo.toml", '[profile.release]',
+    { "profile.release": "type" }],
+  ["config.toml", 'server.port = 8080 # local',
+    { "8080": "number", "server.port": "property", "# local": "comment" }],
+  ["meta.toml", 'build = { date = 2026-12-01, debug = false, name = "A#B" }',
+    { date: "property", "2026-12-01": "number", false: "constant", '"A#B"': "string" }],
+  ["index.html", '<button class="cta" style="color: #abc">A &amp; B</button>',
+    { button: "type", class: "property", '"cta"': "string", style: "property", color: "property", "#abc": "constant", "&amp;": "constant" }],
+  ["index.htm", '<style>.box { padding: 4px; }</style>',
+    { "4": "number", ".box": "type", padding: "property", px: "constant" }],
+  ["theme.css", '.card:hover { color: var(--accent, #bada55) !important; }',
+    { ".card": "type", ":hover": "keyword", color: "property", var: "function", "--accent": "variable", "#bada55": "constant", "!important": "keyword" }],
+  ["base.css", 'button { color: inherit; background: transparent; }',
+    { button: "type", inherit: "keyword", transparent: "constant" }],
+  ["app.css", '@media (min-width: 32rem) {',
+    { "32": "number", "@media": "keyword", "min-width": "property", rem: "constant" }],
+]) {
+  test(`syntax colours in ${file}`, () => colours(file, line, expected));
+}
